@@ -510,7 +510,11 @@ is_vpn_running() { [ -f "$PID_FILE" ] || return 1; local pid; pid="$(cat "$PID_F
 _check_port_free() { local port="$1"; ensure_cmd_ss || true; if command -v ss &>/dev/null && ss -lntup 2>/dev/null | _gq ":${port} "; then return 1; fi; return 0; }
 # For the preflight: a port is usable if it is free, or if it is held by this tool's own running session (a restart stops that first)
 _port_usable() {
-  if { svc_active || is_vpn_running; } && [ "$(sed -n 's/^SOCKS_PORT=//p' "$STATE_FILE" 2>/dev/null)" = "$1" ]; then return 0; fi
+  if { svc_active || is_vpn_running; } && [ "$(sed -n 's/^SOCKS_PORT=//p' "$STATE_FILE" 2>/dev/null)" = "$1" ]; then
+    local p; for p in $(ss -Hlntp "sport = :$1" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); do
+      case "$(cat "/proc/$p/comm" 2>/dev/null)" in ""|ocproxy) ;; *) grep -qE "^$p( |\$)" "$SOCAT_PID_FILE" "$SOCAT_PID_FILE_V6" 2>/dev/null || return 1 ;; esac
+    done; return 0
+  fi
   _check_port_free "$1"
 }
 
@@ -602,8 +606,8 @@ netns_write_resolv() {
 _ns_forward() { # add|del
   local -a r_out=(-i "$VETH_HOST" -m comment --comment ocm-netns -j ACCEPT)
   local -a r_back=(-o "$VETH_HOST" -m conntrack --ctstate "ESTABLISHED,RELATED" -m comment --comment ocm-netns -j ACCEPT)
-  while "$IPTABLES_CMD" -w -D FORWARD "${r_out[@]}" 2>/dev/null; do :; done
-  while "$IPTABLES_CMD" -w -D FORWARD "${r_back[@]}" 2>/dev/null; do :; done
+  local l
+  while IFS= read -r l; do eval "\"\$IPTABLES_CMD\" -w -D ${l#-A }" 2>/dev/null || true; done < <("$IPTABLES_CMD" -w -S FORWARD 2>/dev/null | grep -E -- '--comment "?ocm-netns"?( |$)')
   [ "$1" = add ] || return 0
   "$IPTABLES_CMD" -w -I FORWARD 1 "${r_out[@]}" && "$IPTABLES_CMD" -w -I FORWARD 1 "${r_back[@]}" && return 0
   ev "SUP netns-forward rule-failed"; return 0
@@ -1413,16 +1417,19 @@ cleanup_ssh_protect_routes() {
 #                Measured locally: with DNAT only, all four access paths failed; adding one SNAT rule made them all work at once.
 #
 #  Unified entry points (the main flow only knows these three):
-#     _fwd_avail <name>                    -> is this backend currently usable
-#     _fwd_setup <backend> <port> <listen addr> -> 0=success, and fills _FWD_DESC / _FWD_STATE
-#     _fwd_teardown <backend>             -> tears down by the rule strings in state, safe to call repeatedly
+#     _fwd_avail <name>                   -> is this backend currently usable
+#     _fwd_sync <backend> <port> <addrs>  -> goes through the addresses: adds those on this host that are not listening, drops those not on this host.
+#                                            Results are in _FWD_UP (listening) and _FWD_LOST (found missing and added again);
+#                                            returns 1 if some address is on this host but none could be set up. Used at startup and for periodic repair
+#     _fwd_teardown <backend>             -> removes everything, safe to call repeatedly
 #  The backend is decided directly by the menu item (3=socat / 4=iptables); there is no longer a "choose preference" step.
-#  New backend: write _fwd_setup_<name> and _fwd_teardown_<name>, add a line in _fwd_avail and each dispatcher
+#  New backend: write _fwd_sync_<name> and _fwd_teardown_<name>, add a line in _fwd_avail and each dispatcher
 #            and an item in the menu; the main flow, stop flow and status display need no changes.
 # ============================================================================
 _FWD_DESC=""    # backend actually used (written as FORWARDER into state)
 _FWD_UP=""      # addresses already listening (written to state as LISTEN_UP)
-_FWD_STATE=""   # extra lines to write into the state file
+_FWD_LOST=""    # processes or rules found missing this time, one per line
+_FWD_AT=0       # time of the last check
 
 _fwd_avail() {
   case "$1" in
@@ -1432,72 +1439,76 @@ _fwd_avail() {
   esac
 }
 
-_fwd_setup() {
+_addr_here() { [ "$1" = 0.0.0.0 ] || "$IP_CMD" -4 route get "$1" 2>/dev/null | _gq '^local '; }   # is this address on this host now
+_fwd_sync() {
+  local a; local -a as=() here=(); _FWD_UP=""; _FWD_LOST=""
+  IFS=',' read -r -a as <<<"$3"
+  for a in "${as[@]}"; do if _addr_here "$a"; then here+=("$a"); fi; done
   case "$1" in
-    socat|iptables) "_fwd_setup_$1" "$2" "$3" ;;
+    socat|iptables) "_fwd_sync_$1" "$2" "${here[@]}" || return 1 ;;
     *) log_err "Unknown forwarding backend: $1"; return 1 ;;
   esac
+  [ ${#here[@]} = 0 ] || [ -n "$_FWD_UP" ]
 }
 _fwd_teardown() {
   case "${1:-}" in
     socat|iptables) "_fwd_teardown_$1" ;;
-    *)
-      # State from older versions may lack the FORWARDER key yet leave RULE_* rule strings; clean them once as a fallback
-      if [ -n "${RULE_DNAT_OUTPUT:-}" ] || [ -n "${RULE_DNAT_PREROUTING:-}" ] || [ -n "${RULE_SNAT:-}" ] || [ -n "${RULE_FORWARD:-}" ]; then
-        _fwd_teardown_iptables
-      fi
-      return 0 ;;
+    # State file lost, or written by an older version without the FORWARDER key: remove whatever is there
+    *) _fwd_teardown_socat; _fwd_teardown_iptables ;;
   esac
 }
 
 # --- Backend 1: socat (process-level relay, default and preferred) ---
-_fwd_setup_socat() {
-  local socks_port="$1" listen_addr="$2" pid_v4="" pid_v6=""
-  socat TCP4-LISTEN:"${socks_port}",bind="${listen_addr}",fork,reuseaddr TCP4:"${VETH_NS_IP}:${socks_port}" >/dev/null 2>&1 &
-  pid_v4=$!; echo "$pid_v4" > "$SOCAT_PID_FILE"
-  sleep 1; if ! kill -0 "$pid_v4" 2>/dev/null; then log_err "socat port forwarding failed to start"; return 1; fi
-  if [[ "$listen_addr" == "0.0.0.0" ]] || [[ "$listen_addr" == "::" ]]; then
-    socat TCP6-LISTEN:"${socks_port}",ipv6only=1,fork,reuseaddr TCP4:"${VETH_NS_IP}:${socks_port}" >/dev/null 2>&1 &
-    pid_v6=$!; echo "$pid_v6" > "$SOCAT_PID_FILE_V6"
-    log "Port forwarding via socat is up (IPv4 PID: $pid_v4, IPv6 PID: $pid_v6)"
-  else
-    log "Port forwarding via socat is up (PID: $pid_v4)"
+# One process per address, plus an IPv6 one for 0.0.0.0 (its address is recorded as ::). Each PID file line is "PID address"; older versions had only a PID
+_is_socat() { local c=""; [[ "$1" =~ ^[0-9]+$ ]] && { read -r c < "/proc/$1/comm"; } 2>/dev/null && [ "$c" = socat ]; }
+_fwd_sync_socat() {
+  local port="$1" p a; local -A run=() want=(); local -a new=(); shift
+  for a in "$@"; do want[$a]=1; if [ "$a" = 0.0.0.0 ] && [ -e /proc/net/if_inet6 ]; then want[::]=1; fi; done
+  while read -r p a; do
+    if [ -z "${want[${a:-?}]:-}" ]; then if _is_socat "$p"; then kill "$p" 2>/dev/null || true; fi
+    elif _is_socat "$p"; then run[$a]=$p
+    else _FWD_LOST="${_FWD_LOST}child-died socat pid=$p addr=$a → restart"$'\n'; fi
+  done < <(cat "$SOCAT_PID_FILE" 2>/dev/null)
+  for a in "${!want[@]}"; do
+    [ -z "${run[$a]:-}" ] || continue
+    if [ "$a" = :: ]; then socat TCP6-LISTEN:"${port}",ipv6only=1,fork,reuseaddr TCP4:"${VETH_NS_IP}:${port}" >/dev/null 2>&1 &
+    else socat TCP4-LISTEN:"${port}",bind="$a",fork,reuseaddr TCP4:"${VETH_NS_IP}:${port}" >/dev/null 2>&1 & fi
+    run[$a]=$!; new+=("$a")
+  done
+  _fwd_socat_save
+  if [ ${#new[@]} -gt 0 ]; then
+    sleep 1   # socat exits right away if the port is taken or the address has just gone
+    for a in "${new[@]}"; do _is_socat "${run[$a]}" || unset "run[$a]"; done
+    _fwd_socat_save
   fi
-  _FWD_DESC="socat"; _FWD_STATE="SOCAT_PID=${pid_v4}"
-  [ -n "$pid_v6" ] && _FWD_STATE="${_FWD_STATE}"$'\n'"SOCAT_PID_V6=${pid_v6}"
+  for a in "$@"; do [ -z "${run[$a]:-}" ] || _FWD_UP="${_FWD_UP:+$_FWD_UP,}$a"; done
   return 0
 }
+_fwd_socat_save() { local a; for a in "${!run[@]}"; do echo "${run[$a]} $a"; done > "$SOCAT_PID_FILE"; }   # run belongs to the caller, _fwd_sync_socat
 _fwd_teardown_socat() {
-  [ -f "$SOCAT_PID_FILE" ] && kill "$(cat "$SOCAT_PID_FILE")" 2>/dev/null || true
-  [ -f "$SOCAT_PID_FILE_V6" ] && kill "$(cat "$SOCAT_PID_FILE_V6")" 2>/dev/null || true
+  local p _
+  while read -r p _; do if _is_socat "$p"; then kill "$p" 2>/dev/null || true; fi; done < <(cat "$SOCAT_PID_FILE" "$SOCAT_PID_FILE_V6" 2>/dev/null)
   return 0
 }
 
 # --- Backend 2: iptables double NAT (fallback when socat is absent) ---
-_fwd_setup_iptables() {
-  # Must be split into two locals: within one local statement ${socks_port} is not yet in effect when expanded,
-  # so bash looks up a same-named variable up the call chain (dynamic scoping). It only works now by luck because _start_netns_logic
-  # has a same-named local; called from anywhere else, dst would become "192.168.200.2:" (empty port).
-  local socks_port="$1" listen_addr="$2"
-  local dst="${VETH_NS_IP}:${socks_port}"
-  local R_OUT R_PRE="" R_SNAT
-  R_SNAT="-p tcp -d ${VETH_NS_IP} --dport ${socks_port} -j SNAT --to-source ${VETH_HOST_IP}"
+# Each rule lives in a RULE_* variable numbered by address (e.g. RULE_DNAT_OUTPUT_10_0_0_5); writing state and teardown go through all of them. Older versions had four keys without numbers
+_fwd_rule() { # has|add|del state-key
+  local t=nat ch op=-C
+  case "$2" in RULE_DNAT_OUTPUT*) ch=OUTPUT ;; RULE_DNAT_PREROUTING*) ch=PREROUTING ;; RULE_SNAT) ch=POSTROUTING ;; RULE_FORWARD) t=filter; ch=FORWARD ;; *) return 1 ;; esac
+  case "$1" in add) op=-A; [ $t = nat ] || op=-I ;; del) op=-D ;; esac
+  # shellcheck disable=SC2086  # the rule string has to be split into arguments
+  "$IPTABLES_CMD" -w -t $t $op $ch ${!2} 2>/dev/null
+}
+# shellcheck disable=SC2034  # the RULE_* variables are used through ${!RULE_@}
+_fwd_sync_iptables() {
+  # Must be split into several locals: within one local statement ${port} is not yet in effect when expanded and would be looked up in the callers.
+  local port="$1" a n k prev=" ${!RULE_@} "; shift
+  local dst="${VETH_NS_IP}:${port}"; local -A keep=()
   # Clear the leftover OUTPUT rule from older versions once: the old "open to all" rule had no addrtype restriction; if the state file
   # is lost (/var/run cleared, or a cross-mode failure) it can neither be deleted nor found - and it sits ahead of the new rule,
   # so local traffic to the same port on external hosts is still hijacked, showing up as "upgraded but nothing changed".
-  "$IPTABLES_CMD" -t nat -D OUTPUT -p tcp --dport "${socks_port}" -j DNAT --to-destination "${dst}" 2>/dev/null || true
-  if [ "$listen_addr" = "0.0.0.0" ] || [ "$listen_addr" = "::" ]; then
-    # Open to all: locally generated traffic goes through OUTPUT, external traffic through PREROUTING; both are needed.
-    # The OUTPUT rule uses addrtype to restrict to "destination is a local address": it covers 127.0.0.1 and the host's private IP
-    # (for the latter, measured, PREROUTING alone does not connect - local traffic never passes PREROUTING), without
-    # hijacking local traffic to the same port on external hosts. addrtype verified working: the counter increases when the destination is a local address
-    # and stays unchanged when the destination is 1.1.1.1.
-    R_OUT="-p tcp -m addrtype --dst-type LOCAL --dport ${socks_port} -j DNAT --to-destination ${dst}"
-    R_PRE="-p tcp --dport ${socks_port} -j DNAT --to-destination ${dst}"
-  else
-    # Local listen only: restrict the destination to 127.0.0.1 and add no PREROUTING - same semantics as socat bind 127.0.0.1
-    R_OUT="-p tcp -d 127.0.0.1 --dport ${socks_port} -j DNAT --to-destination ${dst}"
-  fi
+  "$IPTABLES_CMD" -w -t nat -D OUTPUT -p tcp --dport "${port}" -j DNAT --to-destination "${dst}" 2>/dev/null || true
   # Key precondition: after OUTPUT DNAT, locally generated traffic still has source address 127.0.0.1. After DNAT
   # netfilter re-routes the packet (ip_route_me_harder), and the kernel uses route_localnet to decide whether
   # 127.0.0.0/8 may leave "this interface"; the default 0 = no, the packet is dropped as a martian,
@@ -1505,36 +1516,41 @@ _fwd_setup_iptables() {
   # The kernel value is IN_DEV_ORCONF - all and the interface value are ORed, so enabling just this veth is enough,
   # no need to touch the global all; the impact is limited to the interface this script creates, and the setting disappears with the veth.
   sysctl -w "net.ipv4.conf.${VETH_HOST}.route_localnet=1" >/dev/null 2>&1 || true
-
-  # -C first, then -A: repeated runs do not stack rules
-  "$IPTABLES_CMD" -t nat -C OUTPUT $R_OUT 2>/dev/null || "$IPTABLES_CMD" -t nat -A OUTPUT $R_OUT \
-    || { log_err "Failed to add iptables DNAT (local)"; return 1; }
-  "$IPTABLES_CMD" -t nat -C POSTROUTING $R_SNAT 2>/dev/null || "$IPTABLES_CMD" -t nat -A POSTROUTING $R_SNAT \
-    || { log_err "Failed to add iptables SNAT"; return 1; }
-  if [ -n "$R_PRE" ]; then
-    "$IPTABLES_CMD" -t nat -C PREROUTING $R_PRE 2>/dev/null || "$IPTABLES_CMD" -t nat -A PREROUTING $R_PRE \
-      || { log_err "Failed to add iptables DNAT (external)"; return 1; }
-  fi
-  _FWD_DESC="iptables"
-  _FWD_STATE="RULE_DNAT_OUTPUT='${R_OUT}'"
-  [ -n "$R_PRE" ] && _FWD_STATE="${_FWD_STATE}"$'\n'"RULE_DNAT_PREROUTING='${R_PRE}'"
-  _FWD_STATE="${_FWD_STATE}"$'\n'"RULE_SNAT='${R_SNAT}'"
-  log "Port forwarding via iptables double NAT is up (DNAT -> ${dst}, SNAT -> ${VETH_HOST_IP})"
-  return 0
+  if [ $# -gt 0 ]; then RULE_SNAT="-p tcp -d ${VETH_NS_IP} --dport ${port} -j SNAT --to-source ${VETH_HOST_IP}"; keep[RULE_SNAT]=1; fi
+  for a in "$@"; do
+    n=${a//./_}; keep[RULE_DNAT_OUTPUT_$n]=1
+    if [ "$a" = 127.0.0.1 ]; then
+      # Local listen only: restrict the destination to 127.0.0.1 and add no PREROUTING - same semantics as socat bind 127.0.0.1
+      printf -v "RULE_DNAT_OUTPUT_$n" '%s' "-p tcp -d 127.0.0.1 --dport ${port} -j DNAT --to-destination ${dst}"; continue
+    fi
+    keep[RULE_DNAT_PREROUTING_$n]=1; keep[RULE_FORWARD]=1
+    # Incoming connections must reach the netns even if the FORWARD policy of the host is DROP: allow only DNATed ones to the proxy port
+    RULE_FORWARD="-o ${VETH_HOST} -d ${VETH_NS_IP} -p tcp --dport ${port} -m conntrack --ctstate DNAT -m comment --comment ocm-netns -j ACCEPT"
+    if [ "$a" = 0.0.0.0 ]; then
+      # Open to all: locally generated traffic goes through OUTPUT, external traffic through PREROUTING; both are needed.
+      # The OUTPUT rule uses addrtype to restrict to "destination is a local address": it covers 127.0.0.1 and the host's private IP
+      # (for the latter, measured, PREROUTING alone does not connect - local traffic never passes PREROUTING), without
+      # hijacking local traffic to the same port on external hosts. addrtype verified working: the counter increases when the destination is a local address
+      # and stays unchanged when the destination is 1.1.1.1.
+      printf -v "RULE_DNAT_OUTPUT_$n" '%s' "-p tcp -m addrtype --dst-type LOCAL --dport ${port} -j DNAT --to-destination ${dst}"
+      printf -v "RULE_DNAT_PREROUTING_$n" '%s' "-p tcp --dport ${port} -j DNAT --to-destination ${dst}"
+    else
+      # A given address: also require it to be local, otherwise traffic to another machine that takes over the address would be hijacked
+      for k in OUTPUT PREROUTING; do printf -v "RULE_DNAT_${k}_$n" '%s' "-p tcp -d ${a} -m addrtype --dst-type LOCAL --dport ${port} -j DNAT --to-destination ${dst}"; done
+    fi
+  done
+  for k in "${!RULE_@}"; do
+    if [ -z "${keep[$k]:-}" ]; then _fwd_rule del "$k" || true; unset "$k"; continue; fi
+    _fwd_rule has "$k" && continue
+    case "$prev" in *" $k "*) _FWD_LOST="${_FWD_LOST}forward-rule-lost $k → restored"$'\n' ;; esac
+    _fwd_rule add "$k" || { log_err "Failed to add the iptables rule: $k"; return 1; }
+  done
+  a="$*"; _FWD_UP=${a// /,}
 }
 _fwd_teardown_iptables() {
-  # Covers both this version (RULE_DNAT_*/RULE_SNAT) and the RULE_FORWARD left by older versions
-  local k="" r=""
-  for k in RULE_DNAT_OUTPUT RULE_DNAT_PREROUTING RULE_SNAT RULE_FORWARD; do
-    r="${!k:-}"
-    [ -n "$r" ] || continue
-    case "$k" in
-      RULE_DNAT_OUTPUT)     eval "\$IPTABLES_CMD -t nat -D OUTPUT ${r}" 2>/dev/null || true ;;
-      RULE_DNAT_PREROUTING) eval "\$IPTABLES_CMD -t nat -D PREROUTING ${r}" 2>/dev/null || true ;;
-      RULE_SNAT)            eval "\$IPTABLES_CMD -t nat -D POSTROUTING ${r}" 2>/dev/null || true ;;
-      RULE_FORWARD)         eval "\$IPTABLES_CMD -D FORWARD ${r}" 2>/dev/null || true ;;
-    esac
-  done
+  # RULE_* come from the state file: both the ones numbered by address and the four keys left by older versions
+  local k
+  for k in "${!RULE_@}"; do _fwd_rule del "$k" || true; unset "$k"; done
   return 0
 }
 
@@ -1647,8 +1663,7 @@ _teardown_session() {
       fi
       [ -f "$GOST_PID_FILE" ] && kill "$(cat "$GOST_PID_FILE")" 2>/dev/null || true
       [ -f "$FB_GOST_PID_FILE" ] && kill "$(cat "$FB_GOST_PID_FILE")" 2>/dev/null || true
-      [ -f "$SOCAT_PID_FILE" ] && kill "$(cat "$SOCAT_PID_FILE")" 2>/dev/null || true
-      [ -f "$SOCAT_PID_FILE_V6" ] && kill "$(cat "$SOCAT_PID_FILE_V6")" 2>/dev/null || true
+      _fwd_teardown ""
       hostnet_recover
       cleanup_ssh_protect_routes
       cleanup_netns
@@ -1847,7 +1862,7 @@ sup_write_state() {
     if [ "${CFG[MODE]}" = netns ]; then
       echo "GOST_PID=${GOST_PID:-}"; echo "FORWARDER=${_FWD_DESC:-}"
       [ -n "${CFG[SOCKS_USER]}" ] && printf 'SOCKS_USER=%q\nSOCKS_PASS=%q\n' "${CFG[SOCKS_USER]}" "${CFG[SOCKS_PASS]}"
-      [ -n "${_FWD_STATE:-}" ] && printf '%s\n' "$_FWD_STATE"
+      local k; for k in "${!RULE_@}"; do printf "%s='%s'\n" "$k" "${!k}"; done
     fi
     echo "KILL_SWITCH=${CFG[KILL_SWITCH]}"
   } > "$STATE_FILE.tmp"
@@ -1871,26 +1886,48 @@ sup_start_proxy() {
   GOST_PID=$!; echo "$GOST_PID" > "$GOST_PID_FILE"
   sleep 1; rm -f "$MAIN_YAML"; kill -0 "$GOST_PID" 2>/dev/null || { sup_log "gost failed to start in netns"; return 1; }
   if [ -z "${_FWD_DESC:-}" ]; then
-    _FWD_DESC=""; _FWD_STATE=""
-    _fwd_setup "${CFG[FORWARDER]}" "$port" "${CFG[LISTEN]}" >/dev/null && _FWD_UP=${CFG[LISTEN]} || { sup_log "Port forwarding (${CFG[FORWARDER]}) setup failed"; return 1; }
+    sup_fwd_sync || { sup_log "Port forwarding (${CFG[FORWARDER]}) setup failed"; return 1; }
   fi
   sup_write_state
-  sup_log "SOCKS5 ready: ${CFG[LISTEN]}:${port} (gost pid $GOST_PID, forwarder ${_FWD_DESC})"
+  sup_log "SOCKS5 ready: ${_FWD_UP:-(no listen address exists yet)}:${port} (gost pid $GOST_PID, forwarder ${_FWD_DESC})"
   return 0
 }
-# Restart gost / socat in place if they exit unexpectedly
+# Check the forwarding once: log what was added, dropped or found missing, then update the state file
+sup_fwd_sync() {
+  local old=",${_FWD_UP:-}," was="${_FWD_DESC:-}" rc=0 a l; local -a as=()
+  _fwd_sync "${CFG[FORWARDER]}" "${CFG[SOCKS_PORT]}" "${CFG[LISTEN]}" || rc=1
+  _FWD_AT=$(now_s)
+  if [ -z "$was" ] && [ $rc = 1 ]; then _fwd_teardown "${CFG[FORWARDER]}"; return 1; fi
+  _FWD_DESC=${CFG[FORWARDER]}
+  while IFS= read -r l; do [ -z "$l" ] || { ev "SUP $l"; sup_log "Part of the port forwarding was missing and has been restored ($l)"; }; done <<<"$_FWD_LOST"
+  IFS=',' read -r -a as <<<"${CFG[LISTEN]}"
+  for a in "${as[@]}"; do
+    case "$old|,$_FWD_UP," in
+      *",$a,"*"|"*",$a,"*) ;;
+      *"|"*",$a,"*) [ -z "$was" ] || { ev "SUP listen-added addr=$a"; sup_log "Listen address $a added"; } ;;
+      *) if [ -z "$was" ] || [[ "$old" == *",$a,"* ]]; then ev "SUP listen-missing addr=$a"; sup_log "Listen address $a is not listening yet; it is added once it appears"; fi ;;
+    esac
+  done
+  sup_write_state
+}
+# Check every 30 seconds; if a socat process has exited, at once
+sup_fwd_tick() {
+  local p dead=0 _
+  [ -n "${_FWD_DESC:-}" ] || return 0
+  if [ $(( $(now_s) - _FWD_AT )) -lt 30 ]; then
+    [ "$_FWD_DESC" = socat ] || return 0
+    while read -r p _; do _is_socat "$p" || dead=1; done < <(cat "$SOCAT_PID_FILE" 2>/dev/null)
+    [ $dead = 1 ] || return 0
+  fi
+  sup_fwd_sync; return 0
+}
+# Restart gost in place if it exits unexpectedly
 sup_check_children() {
   [ "${CFG[MODE]}" = netns ] || return 0
   if [ -n "$GOST_PID" ] && ! kill -0 "$GOST_PID" 2>/dev/null; then
     ev "SUP child-died gost pid=$GOST_PID → restart"; sup_log "gost exited, restarting"; sup_start_proxy || true
   fi
-  if [ "${_FWD_DESC:-}" = socat ]; then
-    local sp; sp=$(cat "$SOCAT_PID_FILE" 2>/dev/null || true)
-    if [[ "$sp" =~ ^[0-9]+$ ]] && ! kill -0 "$sp" 2>/dev/null; then
-      ev "SUP child-died socat pid=$sp → restart"; sup_log "socat exited, reconfiguring forwarding"
-      _FWD_STATE=""; _fwd_setup socat "${CFG[SOCKS_PORT]}" "${CFG[LISTEN]}" >/dev/null && sup_write_state
-    fi
-  fi
+  sup_fwd_tick
   [ "${CFG[DNS_FAST]}" = on ] && dns_fast_apply
   return 0
 }
@@ -2081,7 +2118,7 @@ sup_classify() {
 }
 
 # sleep that can be interrupted by SIGTERM
-sup_sleep() { local end=$(( $(now_s) + $1 )); while [ "$(now_s)" -lt "$end" ] && [ "$SUP_STOP" = 0 ]; do fb_tick; sleep 1 & wait $! 2>/dev/null; done; }
+sup_sleep() { local end=$(( $(now_s) + $1 )); while [ "$(now_s)" -lt "$end" ] && [ "$SUP_STOP" = 0 ]; do fb_tick; sup_fwd_tick; sleep 1 & wait $! 2>/dev/null; done; }
 
 # Wait for the network before starting: with no default route yet, or a gateway name that does not resolve (common right after boot), retry later instead of exiting as a configuration error.
 # Nothing on the network has been touched yet, and this does not count towards reconnects per hour. Returns 1 if asked to stop while waiting
@@ -2163,7 +2200,7 @@ _supervise() {
     sup_log "Found leftovers from the previous session, cleaning up first"; _teardown_session >/dev/null 2>&1
   fi
   hostnet_recover
-  GOST_PID=""; _FWD_DESC=""; _FWD_STATE=""   # cleanup sourced the old state; avoid reusing old values
+  GOST_PID=""; _FWD_DESC=""; _FWD_UP=""   # cleanup sourced the old state; avoid reusing old values
   FB_MODE=0; FB_ACTIVE=0; FB_KEY=""; FB_GOST_PID=""; rm -f "$FB_STATE_FILE"
   if ! account_load "${CFG[ACCOUNT]}"; then set_phase failed:account; ev "SUP fail reason=account"; exit 3; fi
   GW_NAME=$(gw_host_of "${CFG[ACCOUNT]}")
@@ -2172,6 +2209,7 @@ _supervise() {
 
   case "${CFG[MODE]}" in
     netns)
+      CFG[LISTEN]=$(listen_norm "${CFG[LISTEN]}" 2>/dev/null) || { sup_log "The listen scope setting is invalid; set it again and start"; set_phase failed:proxy; ev "SUP fail reason=listen"; exit 3; }
       if [ "${CFG[IPV6_FORWARD]}" = on ]; then OCM_IPV6_FORWARD=1; else OCM_IPV6_FORWARD=0; fi
       setup_netns >/dev/null || { set_phase failed:netns; ev "SUP fail reason=netns"; _teardown_session >/dev/null 2>&1; exit 3; }
       sup_log "Netns ${NETNS_NAME} is ready"
@@ -2182,7 +2220,7 @@ _supervise() {
       sup_log "SSH protection routes configured" ;;
     ocproxy) : ;;
   esac
-  _FWD_DESC=""; _FWD_STATE=""
+  _FWD_DESC=""; _FWD_UP=""
   sup_write_state
   sup_build_oc
 
@@ -2203,7 +2241,7 @@ _supervise() {
       if [ $up = 0 ]; then
         if sup_tunnel_up; then up=1; sup_on_up || break
         elif [ $(( $(now_s) - t0 )) -ge 75 ]; then sup_log "Tunnel not up within 75 seconds, ending this attempt"; kill -TERM "$OC_PID" 2>/dev/null; fi
-        [ $up = 0 ] && fb_tick
+        [ $up = 0 ] && { fb_tick; sup_fwd_tick; }
         interval=1
       else
         sup_check_children; sup_planned_check; interval=3; [ "$PLANNED_SENT" -gt 0 ] && interval=1

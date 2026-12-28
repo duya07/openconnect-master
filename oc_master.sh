@@ -510,7 +510,11 @@ is_vpn_running() { [ -f "$PID_FILE" ] || return 1; local pid; pid="$(cat "$PID_F
 _check_port_free() { local port="$1"; ensure_cmd_ss || true; if command -v ss &>/dev/null && ss -lntup 2>/dev/null | _gq ":${port} "; then return 1; fi; return 0; }
 # 启动前检查用：端口空着，或者占着它的就是正在运行的本程序会话（重启时会先停掉），都算可用
 _port_usable() {
-  if { svc_active || is_vpn_running; } && [ "$(sed -n 's/^SOCKS_PORT=//p' "$STATE_FILE" 2>/dev/null)" = "$1" ]; then return 0; fi
+  if { svc_active || is_vpn_running; } && [ "$(sed -n 's/^SOCKS_PORT=//p' "$STATE_FILE" 2>/dev/null)" = "$1" ]; then
+    local p; for p in $(ss -Hlntp "sport = :$1" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); do
+      case "$(cat "/proc/$p/comm" 2>/dev/null)" in ""|ocproxy) ;; *) grep -qE "^$p( |\$)" "$SOCAT_PID_FILE" "$SOCAT_PID_FILE_V6" 2>/dev/null || return 1 ;; esac
+    done; return 0
+  fi
   _check_port_free "$1"
 }
 
@@ -602,8 +606,8 @@ netns_write_resolv() {
 _ns_forward() { # add|del
   local -a r_out=(-i "$VETH_HOST" -m comment --comment ocm-netns -j ACCEPT)
   local -a r_back=(-o "$VETH_HOST" -m conntrack --ctstate "ESTABLISHED,RELATED" -m comment --comment ocm-netns -j ACCEPT)
-  while "$IPTABLES_CMD" -w -D FORWARD "${r_out[@]}" 2>/dev/null; do :; done
-  while "$IPTABLES_CMD" -w -D FORWARD "${r_back[@]}" 2>/dev/null; do :; done
+  local l
+  while IFS= read -r l; do eval "\"\$IPTABLES_CMD\" -w -D ${l#-A }" 2>/dev/null || true; done < <("$IPTABLES_CMD" -w -S FORWARD 2>/dev/null | grep -E -- '--comment "?ocm-netns"?( |$)')
   [ "$1" = add ] || return 0
   "$IPTABLES_CMD" -w -I FORWARD 1 "${r_out[@]}" && "$IPTABLES_CMD" -w -I FORWARD 1 "${r_back[@]}" && return 0
   ev "SUP netns-forward rule-failed"; return 0
@@ -1413,16 +1417,19 @@ cleanup_ssh_protect_routes() {
 #                本机实测：仅 DNAT 时四种访问方式全灭；补一条 SNAT 后立即全通。
 #
 #  统一入口（主流程只认这三个）：
-#     _fwd_avail <名>                    → 该后端当前可用吗
-#     _fwd_setup <后端> <端口> <监听地址> → 0=成功，并填好 _FWD_DESC / _FWD_STATE
-#     _fwd_teardown <后端>             → 按 state 里的规则串拆除，可重复调用
+#     _fwd_avail <名>                     → 该后端当前可用吗
+#     _fwd_sync <后端> <端口> <地址列表>  → 逐个地址对一遍：在本机而没监听的补上，不在本机的撤下。
+#                                           结果放在 _FWD_UP（已监听）和 _FWD_LOST（发现丢了、已重新补的）；
+#                                           有地址在本机、却一个都没监听上时返回 1。启动时和之后定时补齐都走它
+#     _fwd_teardown <后端>                → 全部拆除，可重复调用
 #  后端由菜单项直接决定（3=socat / 4=iptables），不再有"选偏好"这一步。
-#  新增后端：写 _fwd_setup_<名> 与 _fwd_teardown_<名>，在 _fwd_avail 与各分发处
+#  新增后端：写 _fwd_sync_<名> 与 _fwd_teardown_<名>，在 _fwd_avail 与各分发处
 #            各加一行、菜单里加一项即可；主流程、停止流程、状态显示都不用改。
 # ============================================================================
 _FWD_DESC=""    # 实际使用的后端名（写进 state 的 FORWARDER）
 _FWD_UP=""      # 已经监听上的地址（写进 state 的 LISTEN_UP）
-_FWD_STATE=""   # 需要额外写进 state 文件的行
+_FWD_LOST=""    # 这次对账发现丢了的进程或规则，每行一个
+_FWD_AT=0       # 上次对账的时间
 
 _fwd_avail() {
   case "$1" in
@@ -1432,72 +1439,76 @@ _fwd_avail() {
   esac
 }
 
-_fwd_setup() {
+_addr_here() { [ "$1" = 0.0.0.0 ] || "$IP_CMD" -4 route get "$1" 2>/dev/null | _gq '^local '; }   # 这个地址现在在本机吗
+_fwd_sync() {
+  local a; local -a as=() here=(); _FWD_UP=""; _FWD_LOST=""
+  IFS=',' read -r -a as <<<"$3"
+  for a in "${as[@]}"; do if _addr_here "$a"; then here+=("$a"); fi; done
   case "$1" in
-    socat|iptables) "_fwd_setup_$1" "$2" "$3" ;;
+    socat|iptables) "_fwd_sync_$1" "$2" "${here[@]}" || return 1 ;;
     *) log_err "未知的转发后端: $1"; return 1 ;;
   esac
+  [ ${#here[@]} = 0 ] || [ -n "$_FWD_UP" ]
 }
 _fwd_teardown() {
   case "${1:-}" in
     socat|iptables) "_fwd_teardown_$1" ;;
-    *)
-      # 更早版本的 state 可能没有 FORWARDER 键、却留下 RULE_* 规则串，兜底清一次
-      if [ -n "${RULE_DNAT_OUTPUT:-}" ] || [ -n "${RULE_DNAT_PREROUTING:-}" ] || [ -n "${RULE_SNAT:-}" ] || [ -n "${RULE_FORWARD:-}" ]; then
-        _fwd_teardown_iptables
-      fi
-      return 0 ;;
+    # 状态文件丢了，或更早版本的状态文件没有 FORWARDER 键：有什么拆什么
+    *) _fwd_teardown_socat; _fwd_teardown_iptables ;;
   esac
 }
 
 # --- 后端 1: socat（进程级中继，默认首选）---
-_fwd_setup_socat() {
-  local socks_port="$1" listen_addr="$2" pid_v4="" pid_v6=""
-  socat TCP4-LISTEN:"${socks_port}",bind="${listen_addr}",fork,reuseaddr TCP4:"${VETH_NS_IP}:${socks_port}" >/dev/null 2>&1 &
-  pid_v4=$!; echo "$pid_v4" > "$SOCAT_PID_FILE"
-  sleep 1; if ! kill -0 "$pid_v4" 2>/dev/null; then log_err "socat 端口转发启动失败"; return 1; fi
-  if [[ "$listen_addr" == "0.0.0.0" ]] || [[ "$listen_addr" == "::" ]]; then
-    socat TCP6-LISTEN:"${socks_port}",ipv6only=1,fork,reuseaddr TCP4:"${VETH_NS_IP}:${socks_port}" >/dev/null 2>&1 &
-    pid_v6=$!; echo "$pid_v6" > "$SOCAT_PID_FILE_V6"
-    log "使用 socat 完成端口转发 (IPv4 PID: $pid_v4, IPv6 PID: $pid_v6)"
-  else
-    log "使用 socat 完成端口转发 (PID: $pid_v4)"
+# 每个地址一个进程，0.0.0.0 另带一个 IPv6 的（地址记作 ::）。PID 文件每行「PID 地址」，旧版本的只有一个 PID
+_is_socat() { local c=""; [[ "$1" =~ ^[0-9]+$ ]] && { read -r c < "/proc/$1/comm"; } 2>/dev/null && [ "$c" = socat ]; }
+_fwd_sync_socat() {
+  local port="$1" p a; local -A run=() want=(); local -a new=(); shift
+  for a in "$@"; do want[$a]=1; if [ "$a" = 0.0.0.0 ] && [ -e /proc/net/if_inet6 ]; then want[::]=1; fi; done
+  while read -r p a; do
+    if [ -z "${want[${a:-?}]:-}" ]; then if _is_socat "$p"; then kill "$p" 2>/dev/null || true; fi
+    elif _is_socat "$p"; then run[$a]=$p
+    else _FWD_LOST="${_FWD_LOST}child-died socat pid=$p addr=$a → restart"$'\n'; fi
+  done < <(cat "$SOCAT_PID_FILE" 2>/dev/null)
+  for a in "${!want[@]}"; do
+    [ -z "${run[$a]:-}" ] || continue
+    if [ "$a" = :: ]; then socat TCP6-LISTEN:"${port}",ipv6only=1,fork,reuseaddr TCP4:"${VETH_NS_IP}:${port}" >/dev/null 2>&1 &
+    else socat TCP4-LISTEN:"${port}",bind="$a",fork,reuseaddr TCP4:"${VETH_NS_IP}:${port}" >/dev/null 2>&1 & fi
+    run[$a]=$!; new+=("$a")
+  done
+  _fwd_socat_save
+  if [ ${#new[@]} -gt 0 ]; then
+    sleep 1   # 端口被占、地址刚消失时 socat 会立刻退出
+    for a in "${new[@]}"; do _is_socat "${run[$a]}" || unset "run[$a]"; done
+    _fwd_socat_save
   fi
-  _FWD_DESC="socat"; _FWD_STATE="SOCAT_PID=${pid_v4}"
-  [ -n "$pid_v6" ] && _FWD_STATE="${_FWD_STATE}"$'\n'"SOCAT_PID_V6=${pid_v6}"
+  for a in "$@"; do [ -z "${run[$a]:-}" ] || _FWD_UP="${_FWD_UP:+$_FWD_UP,}$a"; done
   return 0
 }
+_fwd_socat_save() { local a; for a in "${!run[@]}"; do echo "${run[$a]} $a"; done > "$SOCAT_PID_FILE"; }   # run 是调用者 _fwd_sync_socat 的
 _fwd_teardown_socat() {
-  [ -f "$SOCAT_PID_FILE" ] && kill "$(cat "$SOCAT_PID_FILE")" 2>/dev/null || true
-  [ -f "$SOCAT_PID_FILE_V6" ] && kill "$(cat "$SOCAT_PID_FILE_V6")" 2>/dev/null || true
+  local p _
+  while read -r p _; do if _is_socat "$p"; then kill "$p" 2>/dev/null || true; fi; done < <(cat "$SOCAT_PID_FILE" "$SOCAT_PID_FILE_V6" 2>/dev/null)
   return 0
 }
 
 # --- 后端 2: iptables 双 NAT（没有 socat 时的兜底）---
-_fwd_setup_iptables() {
-  # 必须拆成两条 local：同一条 local 语句里的 ${socks_port} 在展开时还没生效，
-  # bash 会去调用链上层找同名变量（动态作用域）。现在恰好因为 _start_netns_logic
-  # 里有同名局部变量才碰巧正确，换一处调用 dst 就会变成 "192.168.200.2:"（端口空）。
-  local socks_port="$1" listen_addr="$2"
-  local dst="${VETH_NS_IP}:${socks_port}"
-  local R_OUT R_PRE="" R_SNAT
-  R_SNAT="-p tcp -d ${VETH_NS_IP} --dport ${socks_port} -j SNAT --to-source ${VETH_HOST_IP}"
+# 每条规则存在变量 RULE_* 里，按地址编号（如 RULE_DNAT_OUTPUT_10_0_0_5），写状态文件和拆除都遍历它们；旧版本是不带编号的四个键
+_fwd_rule() { # has|add|del 状态键
+  local t=nat ch op=-C
+  case "$2" in RULE_DNAT_OUTPUT*) ch=OUTPUT ;; RULE_DNAT_PREROUTING*) ch=PREROUTING ;; RULE_SNAT) ch=POSTROUTING ;; RULE_FORWARD) t=filter; ch=FORWARD ;; *) return 1 ;; esac
+  case "$1" in add) op=-A; [ $t = nat ] || op=-I ;; del) op=-D ;; esac
+  # shellcheck disable=SC2086  # 规则串要按空格拆成参数
+  "$IPTABLES_CMD" -w -t $t $op $ch ${!2} 2>/dev/null
+}
+# shellcheck disable=SC2034  # RULE_* 经 ${!RULE_@} 使用
+_fwd_sync_iptables() {
+  # 必须拆成几条 local：同一条 local 语句里的 ${port} 在展开时还没生效，会去调用链上层找同名变量。
+  local port="$1" a n k prev=" ${!RULE_@} "; shift
+  local dst="${VETH_NS_IP}:${port}"; local -A keep=()
   # 清一次旧版本遗留的 OUTPUT 规则：旧版"对全网开放"那条没有 addrtype 限制，如果 state 文件
   # 丢了（/var/run 被清、或跨模式异常），它既删不掉也发现不了——而它会排在新规则前面，
   # 于是本机发往外部主机同端口的流量仍被劫持，表现为"升级了却没变化"。
-  "$IPTABLES_CMD" -t nat -D OUTPUT -p tcp --dport "${socks_port}" -j DNAT --to-destination "${dst}" 2>/dev/null || true
-  if [ "$listen_addr" = "0.0.0.0" ] || [ "$listen_addr" = "::" ]; then
-    # 对全网开放：本机产生的流量走 OUTPUT、外部来的走 PREROUTING，两条都要有。
-    # OUTPUT 这条用 addrtype 限定"目标是本机地址"：既覆盖 127.0.0.1 与本机的内网 IP
-    # （后者实测只加 PREROUTING 是连不上的——本机流量根本不经过 PREROUTING），又不会把
-    # 本机主动发往外部主机同一端口的流量也劫持进来。addrtype 实测可用：目标是本机地址
-    # 时计数增加、目标是 1.1.1.1 时计数不变。
-    R_OUT="-p tcp -m addrtype --dst-type LOCAL --dport ${socks_port} -j DNAT --to-destination ${dst}"
-    R_PRE="-p tcp --dport ${socks_port} -j DNAT --to-destination ${dst}"
-  else
-    # 只监听本地：限定目标为 127.0.0.1，且不加 PREROUTING —— 语义与 socat bind 127.0.0.1 一致
-    R_OUT="-p tcp -d 127.0.0.1 --dport ${socks_port} -j DNAT --to-destination ${dst}"
-  fi
+  "$IPTABLES_CMD" -w -t nat -D OUTPUT -p tcp --dport "${port}" -j DNAT --to-destination "${dst}" 2>/dev/null || true
   # 关键前提：本机产生的流量经 OUTPUT DNAT 后，源地址仍然是 127.0.0.1。DNAT 之后
   # netfilter 会重新做一次路由（ip_route_me_harder），内核按 route_localnet 判断
   # 127.0.0.0/8 能不能从"这个接口"出去；默认 0 = 不能，包被当 martian 丢弃，
@@ -1505,36 +1516,41 @@ _fwd_setup_iptables() {
   # 内核取值是 IN_DEV_ORCONF —— all 与接口值取 OR，所以只放开这个 veth 就够，
   # 不必动全局 all；影响面限于本脚本自己建的接口，veth 删除后设置随之消失。
   sysctl -w "net.ipv4.conf.${VETH_HOST}.route_localnet=1" >/dev/null 2>&1 || true
-
-  # 先 -C 再 -A：重复运行不会叠加规则
-  "$IPTABLES_CMD" -t nat -C OUTPUT $R_OUT 2>/dev/null || "$IPTABLES_CMD" -t nat -A OUTPUT $R_OUT \
-    || { log_err "iptables DNAT(本机) 添加失败"; return 1; }
-  "$IPTABLES_CMD" -t nat -C POSTROUTING $R_SNAT 2>/dev/null || "$IPTABLES_CMD" -t nat -A POSTROUTING $R_SNAT \
-    || { log_err "iptables SNAT 添加失败"; return 1; }
-  if [ -n "$R_PRE" ]; then
-    "$IPTABLES_CMD" -t nat -C PREROUTING $R_PRE 2>/dev/null || "$IPTABLES_CMD" -t nat -A PREROUTING $R_PRE \
-      || { log_err "iptables DNAT(外部) 添加失败"; return 1; }
-  fi
-  _FWD_DESC="iptables"
-  _FWD_STATE="RULE_DNAT_OUTPUT='${R_OUT}'"
-  [ -n "$R_PRE" ] && _FWD_STATE="${_FWD_STATE}"$'\n'"RULE_DNAT_PREROUTING='${R_PRE}'"
-  _FWD_STATE="${_FWD_STATE}"$'\n'"RULE_SNAT='${R_SNAT}'"
-  log "已用 iptables 双 NAT 完成端口转发 (DNAT → ${dst}，SNAT → ${VETH_HOST_IP})"
-  return 0
+  if [ $# -gt 0 ]; then RULE_SNAT="-p tcp -d ${VETH_NS_IP} --dport ${port} -j SNAT --to-source ${VETH_HOST_IP}"; keep[RULE_SNAT]=1; fi
+  for a in "$@"; do
+    n=${a//./_}; keep[RULE_DNAT_OUTPUT_$n]=1
+    if [ "$a" = 127.0.0.1 ]; then
+      # 只监听本地：限定目标为 127.0.0.1，且不加 PREROUTING —— 语义与 socat bind 127.0.0.1 一致
+      printf -v "RULE_DNAT_OUTPUT_$n" '%s' "-p tcp -d 127.0.0.1 --dport ${port} -j DNAT --to-destination ${dst}"; continue
+    fi
+    keep[RULE_DNAT_PREROUTING_$n]=1; keep[RULE_FORWARD]=1
+    # 宿主 FORWARD 策略是 DROP 时外面进来的连接也要能到 netns：只放行经 DNAT、去往代理端口的
+    RULE_FORWARD="-o ${VETH_HOST} -d ${VETH_NS_IP} -p tcp --dport ${port} -m conntrack --ctstate DNAT -m comment --comment ocm-netns -j ACCEPT"
+    if [ "$a" = 0.0.0.0 ]; then
+      # 对全网开放：本机产生的流量走 OUTPUT、外部来的走 PREROUTING，两条都要有。
+      # OUTPUT 这条用 addrtype 限定"目标是本机地址"：既覆盖 127.0.0.1 与本机的内网 IP
+      # （后者实测只加 PREROUTING 是连不上的——本机流量根本不经过 PREROUTING），又不会把
+      # 本机主动发往外部主机同一端口的流量也劫持进来。addrtype 实测可用：目标是本机地址
+      # 时计数增加、目标是 1.1.1.1 时计数不变。
+      printf -v "RULE_DNAT_OUTPUT_$n" '%s' "-p tcp -m addrtype --dst-type LOCAL --dport ${port} -j DNAT --to-destination ${dst}"
+      printf -v "RULE_DNAT_PREROUTING_$n" '%s' "-p tcp --dport ${port} -j DNAT --to-destination ${dst}"
+    else
+      # 指定地址：也限定「是本机地址」，否则地址换到别的机器后，发往那台机器的流量会被劫持
+      for k in OUTPUT PREROUTING; do printf -v "RULE_DNAT_${k}_$n" '%s' "-p tcp -d ${a} -m addrtype --dst-type LOCAL --dport ${port} -j DNAT --to-destination ${dst}"; done
+    fi
+  done
+  for k in "${!RULE_@}"; do
+    if [ -z "${keep[$k]:-}" ]; then _fwd_rule del "$k" || true; unset "$k"; continue; fi
+    _fwd_rule has "$k" && continue
+    case "$prev" in *" $k "*) _FWD_LOST="${_FWD_LOST}forward-rule-lost $k → restored"$'\n' ;; esac
+    _fwd_rule add "$k" || { log_err "iptables 规则添加失败：$k"; return 1; }
+  done
+  a="$*"; _FWD_UP=${a// /,}
 }
 _fwd_teardown_iptables() {
-  # 同时覆盖本版本(RULE_DNAT_*/RULE_SNAT)与更早版本留下的 RULE_FORWARD
-  local k="" r=""
-  for k in RULE_DNAT_OUTPUT RULE_DNAT_PREROUTING RULE_SNAT RULE_FORWARD; do
-    r="${!k:-}"
-    [ -n "$r" ] || continue
-    case "$k" in
-      RULE_DNAT_OUTPUT)     eval "\$IPTABLES_CMD -t nat -D OUTPUT ${r}" 2>/dev/null || true ;;
-      RULE_DNAT_PREROUTING) eval "\$IPTABLES_CMD -t nat -D PREROUTING ${r}" 2>/dev/null || true ;;
-      RULE_SNAT)            eval "\$IPTABLES_CMD -t nat -D POSTROUTING ${r}" 2>/dev/null || true ;;
-      RULE_FORWARD)         eval "\$IPTABLES_CMD -D FORWARD ${r}" 2>/dev/null || true ;;
-    esac
-  done
+  # RULE_* 来自状态文件：这个版本按地址编号的，和旧版本留下的四个键，都在这里
+  local k
+  for k in "${!RULE_@}"; do _fwd_rule del "$k" || true; unset "$k"; done
   return 0
 }
 
@@ -1647,8 +1663,7 @@ _teardown_session() {
       fi
       [ -f "$GOST_PID_FILE" ] && kill "$(cat "$GOST_PID_FILE")" 2>/dev/null || true
       [ -f "$FB_GOST_PID_FILE" ] && kill "$(cat "$FB_GOST_PID_FILE")" 2>/dev/null || true
-      [ -f "$SOCAT_PID_FILE" ] && kill "$(cat "$SOCAT_PID_FILE")" 2>/dev/null || true
-      [ -f "$SOCAT_PID_FILE_V6" ] && kill "$(cat "$SOCAT_PID_FILE_V6")" 2>/dev/null || true
+      _fwd_teardown ""
       hostnet_recover
       cleanup_ssh_protect_routes
       cleanup_netns
@@ -1847,7 +1862,7 @@ sup_write_state() {
     if [ "${CFG[MODE]}" = netns ]; then
       echo "GOST_PID=${GOST_PID:-}"; echo "FORWARDER=${_FWD_DESC:-}"
       [ -n "${CFG[SOCKS_USER]}" ] && printf 'SOCKS_USER=%q\nSOCKS_PASS=%q\n' "${CFG[SOCKS_USER]}" "${CFG[SOCKS_PASS]}"
-      [ -n "${_FWD_STATE:-}" ] && printf '%s\n' "$_FWD_STATE"
+      local k; for k in "${!RULE_@}"; do printf "%s='%s'\n" "$k" "${!k}"; done
     fi
     echo "KILL_SWITCH=${CFG[KILL_SWITCH]}"
   } > "$STATE_FILE.tmp"
@@ -1871,26 +1886,48 @@ sup_start_proxy() {
   GOST_PID=$!; echo "$GOST_PID" > "$GOST_PID_FILE"
   sleep 1; rm -f "$MAIN_YAML"; kill -0 "$GOST_PID" 2>/dev/null || { sup_log "gost 在 netns 中启动失败"; return 1; }
   if [ -z "${_FWD_DESC:-}" ]; then
-    _FWD_DESC=""; _FWD_STATE=""
-    _fwd_setup "${CFG[FORWARDER]}" "$port" "${CFG[LISTEN]}" >/dev/null && _FWD_UP=${CFG[LISTEN]} || { sup_log "端口转发（${CFG[FORWARDER]}）配置失败"; return 1; }
+    sup_fwd_sync || { sup_log "端口转发（${CFG[FORWARDER]}）配置失败"; return 1; }
   fi
   sup_write_state
-  sup_log "SOCKS5 已就绪：${CFG[LISTEN]}:${port}（gost pid $GOST_PID，转发 ${_FWD_DESC}）"
+  sup_log "SOCKS5 已就绪：${_FWD_UP:-（监听地址都还没出现）}:${port}（gost pid $GOST_PID，转发 ${_FWD_DESC}）"
   return 0
 }
-# gost / socat 意外退出时就地拉起
+# 转发对账一次：记下补上的、撤下的和丢了的，再更新状态文件
+sup_fwd_sync() {
+  local old=",${_FWD_UP:-}," was="${_FWD_DESC:-}" rc=0 a l; local -a as=()
+  _fwd_sync "${CFG[FORWARDER]}" "${CFG[SOCKS_PORT]}" "${CFG[LISTEN]}" || rc=1
+  _FWD_AT=$(now_s)
+  if [ -z "$was" ] && [ $rc = 1 ]; then _fwd_teardown "${CFG[FORWARDER]}"; return 1; fi
+  _FWD_DESC=${CFG[FORWARDER]}
+  while IFS= read -r l; do [ -z "$l" ] || { ev "SUP $l"; sup_log "端口转发缺了一部分，已补上（$l）"; }; done <<<"$_FWD_LOST"
+  IFS=',' read -r -a as <<<"${CFG[LISTEN]}"
+  for a in "${as[@]}"; do
+    case "$old|,$_FWD_UP," in
+      *",$a,"*"|"*",$a,"*) ;;
+      *"|"*",$a,"*) [ -z "$was" ] || { ev "SUP listen-added addr=$a"; sup_log "监听地址 $a 已补上"; } ;;
+      *) if [ -z "$was" ] || [[ "$old" == *",$a,"* ]]; then ev "SUP listen-missing addr=$a"; sup_log "监听地址 $a 还没监听上，出现后自动补上"; fi ;;
+    esac
+  done
+  sup_write_state
+}
+# 每 30 秒对账一次；socat 进程退出则马上补
+sup_fwd_tick() {
+  local p dead=0 _
+  [ -n "${_FWD_DESC:-}" ] || return 0
+  if [ $(( $(now_s) - _FWD_AT )) -lt 30 ]; then
+    [ "$_FWD_DESC" = socat ] || return 0
+    while read -r p _; do _is_socat "$p" || dead=1; done < <(cat "$SOCAT_PID_FILE" 2>/dev/null)
+    [ $dead = 1 ] || return 0
+  fi
+  sup_fwd_sync; return 0
+}
+# gost 意外退出时就地拉起
 sup_check_children() {
   [ "${CFG[MODE]}" = netns ] || return 0
   if [ -n "$GOST_PID" ] && ! kill -0 "$GOST_PID" 2>/dev/null; then
     ev "SUP child-died gost pid=$GOST_PID → restart"; sup_log "gost 已退出，重新启动"; sup_start_proxy || true
   fi
-  if [ "${_FWD_DESC:-}" = socat ]; then
-    local sp; sp=$(cat "$SOCAT_PID_FILE" 2>/dev/null || true)
-    if [[ "$sp" =~ ^[0-9]+$ ]] && ! kill -0 "$sp" 2>/dev/null; then
-      ev "SUP child-died socat pid=$sp → restart"; sup_log "socat 已退出，重新配置转发"
-      _FWD_STATE=""; _fwd_setup socat "${CFG[SOCKS_PORT]}" "${CFG[LISTEN]}" >/dev/null && sup_write_state
-    fi
-  fi
+  sup_fwd_tick
   [ "${CFG[DNS_FAST]}" = on ] && dns_fast_apply
   return 0
 }
@@ -2081,7 +2118,7 @@ sup_classify() {
 }
 
 # 可被 SIGTERM 打断的 sleep
-sup_sleep() { local end=$(( $(now_s) + $1 )); while [ "$(now_s)" -lt "$end" ] && [ "$SUP_STOP" = 0 ]; do fb_tick; sleep 1 & wait $! 2>/dev/null; done; }
+sup_sleep() { local end=$(( $(now_s) + $1 )); while [ "$(now_s)" -lt "$end" ] && [ "$SUP_STOP" = 0 ]; do fb_tick; sup_fwd_tick; sleep 1 & wait $! 2>/dev/null; done; }
 
 # 启动前等网络：还没有默认路由，或网关域名暂时解析不到（刚开机时常见），就隔一会儿再试，不当成配置错误退出。
 # 此时还没动过任何网络设置，也不占每小时重连次数。返回 1 = 等待期间收到停止
@@ -2163,7 +2200,7 @@ _supervise() {
     sup_log "发现上次会话的残留，先清理"; _teardown_session >/dev/null 2>&1
   fi
   hostnet_recover
-  GOST_PID=""; _FWD_DESC=""; _FWD_STATE=""   # 清理时 source 过旧 state，避免沿用旧值
+  GOST_PID=""; _FWD_DESC=""; _FWD_UP=""   # 清理时 source 过旧 state，避免沿用旧值
   FB_MODE=0; FB_ACTIVE=0; FB_KEY=""; FB_GOST_PID=""; rm -f "$FB_STATE_FILE"
   if ! account_load "${CFG[ACCOUNT]}"; then set_phase failed:account; ev "SUP fail reason=account"; exit 3; fi
   GW_NAME=$(gw_host_of "${CFG[ACCOUNT]}")
@@ -2172,6 +2209,7 @@ _supervise() {
 
   case "${CFG[MODE]}" in
     netns)
+      CFG[LISTEN]=$(listen_norm "${CFG[LISTEN]}" 2>/dev/null) || { sup_log "监听范围的设置不对，重新设置后再启动"; set_phase failed:proxy; ev "SUP fail reason=listen"; exit 3; }
       if [ "${CFG[IPV6_FORWARD]}" = on ]; then OCM_IPV6_FORWARD=1; else OCM_IPV6_FORWARD=0; fi
       setup_netns >/dev/null || { set_phase failed:netns; ev "SUP fail reason=netns"; _teardown_session >/dev/null 2>&1; exit 3; }
       sup_log "Netns ${NETNS_NAME} 已就绪"
@@ -2182,7 +2220,7 @@ _supervise() {
       sup_log "SSH 保护路由已配置" ;;
     ocproxy) : ;;
   esac
-  _FWD_DESC=""; _FWD_STATE=""
+  _FWD_DESC=""; _FWD_UP=""
   sup_write_state
   sup_build_oc
 
@@ -2203,7 +2241,7 @@ _supervise() {
       if [ $up = 0 ]; then
         if sup_tunnel_up; then up=1; sup_on_up || break
         elif [ $(( $(now_s) - t0 )) -ge 75 ]; then sup_log "75 秒内隧道未就绪，结束本次尝试"; kill -TERM "$OC_PID" 2>/dev/null; fi
-        [ $up = 0 ] && fb_tick
+        [ $up = 0 ] && { fb_tick; sup_fwd_tick; }
         interval=1
       else
         sup_check_children; sup_planned_check; interval=3; [ "$PLANNED_SENT" -gt 0 ] && interval=1
