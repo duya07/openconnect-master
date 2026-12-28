@@ -82,7 +82,7 @@ Three Running Modes | systemd-managed + Auto-Reconnect | Built-in Diagnostic Log
 - `iptables` - Fallback port forwarding (double NAT), netns egress NAT, kill switch
 - `iproute2` - Network configuration tools
 - `at` - 3-minute failsafe rollback on the first start in Default Mode
-- `curl` - Public IP lookup, downloading the gost install script
+- `curl` - Public IP lookup, downloading the gost package (pinned to v3.2.6, sha256 verified)
 
 ## 🚀 Quick Start
 
@@ -395,6 +395,7 @@ ip netns exec ocm_vpn_space ss -lntp            # gost listens inside the netns
 - 🔧 **Fixed**: adding an account from the menu lost backslashes and leading/trailing spaces in the password, and deleting an account could leave the default pointing at a different one. The default now always follows the same account (if the default itself is deleted, the first account becomes the default and you are told); accounts cannot be deleted while the VPN is running; account files edited on Windows (CRLF) work as is
 - 🔧 **Fixed**: an invalid cron expression made the menu exit without an explanation. The reason given by crontab is now shown, the menu stays open and existing jobs are left alone
 - 🔧 **Fixed**: pressing `t` (this run only) and then `s` before starting also wrote the temporary values into the settings file; command-line options such as `-P` did the same. `s` now saves only what you change in `s`
+- 🔒 **Security**: installing gost no longer downloads and runs a remote script. The v3.2.6 package is fetched from the GitHub release and installed only if it matches the built-in sha256; an existing gost is left alone. amd64, arm64, armv7 and 386 are supported; other architectures get a manual-install hint
 
 ### v8.2.0 (2026-11-13)
 

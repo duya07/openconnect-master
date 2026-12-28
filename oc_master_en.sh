@@ -262,26 +262,34 @@ ensure_pkg_openconnect() { command -v openconnect &>/dev/null || { _pkg_install 
 ensure_pkg_ocproxy()     { command -v ocproxy     &>/dev/null || { _pkg_install ocproxy; command -v ocproxy &>/dev/null || { log_err "Failed to install ocproxy"; exit 1; }; _mark_dep_installed ocproxy; log "ocproxy installed (marked as installed by this script)"; }; }
 ensure_pkg_iptables()    { command -v iptables    &>/dev/null || { _pkg_install iptables; command -v iptables &>/dev/null || { log_err "Failed to install iptables"; exit 1; }; log "iptables is ready"; }; }
 ensure_cmd_ss()          { command -v ss &>/dev/null || { _pkg_install iproute2 || _pkg_install iproute; log "iproute2 is ready"; }; }
+# Pinned gost version: download this architecture's package from the GitHub release and install it only if the sha256 (from that release's checksums.txt) matches
+GOST_VER=3.2.6
 _install_gost_now() { # only installs, does not ask (the caller asks, to avoid asking twice)
-  log_info "Installing gost using the official script..."
+  local arch="" sum="" dir="" base="https://github.com/go-gost/gost/releases"
+  case "$(uname -m)" in
+    x86_64|amd64)  arch=amd64; sum=b39037b0380ea001fb3c0c28441c2e10bfc694f90682739a65b53e55dce5238b ;;
+    aarch64|arm64) arch=arm64; sum=f674c8f4a033dc1dfd4f0d5e9602fbe5b0d0f81307bf3794f44b5b5d6d622eae ;;
+    armv7*|armv8l) arch=armv7; sum=d0a2c0c3c8ac9ef0a7f8fc0fb1f75d1b5dec98c17d5d8680380d270f6358176e ;;
+    i[3-6]86)      arch=386;   sum=864245010eff01d509b70ddd4d13cfcd44bdb683bd09f64bb294dcf4f02724df ;;
+    *) log_err "No gost package for this architecture ($(uname -m)). Download it from ${base} manually and put it at /usr/local/bin/gost."; return 1 ;;
+  esac
+  log_info "Downloading gost v${GOST_VER} (${arch})..."
   if ! command -v curl &>/dev/null; then _pkg_install curl; fi
-  # Must not be written as `bash <(curl ...) --install || {...}`: a failure inside process substitution is not caught by `||` -
-  # when curl fails on DNS/network/404, bash just reads empty input and exits 0, so that failure branch is dead code,
-  # and the real failure only shows up at the command -v below (with a hint pointing at PATH instead of the network). Download first, then run.
-  local _gi="/tmp/oc_gost_install.$$.sh"
-  if ! "$CURL_CMD" -fsSL "https://github.com/go-gost/gost/raw/master/install.sh" -o "$_gi"; then
-    log_err "Failed to download the gost installer (network/proxy/404). Check the network or install gost manually."
-    rm -f "$_gi" 2>/dev/null || true
-    return 1
+  dir=$(mktemp -d) || { log_err "Cannot create a temporary directory."; return 1; }
+  if ! "$CURL_CMD" -fsSL "${base}/download/v${GOST_VER}/gost_${GOST_VER}_linux_${arch}.tar.gz" -o "$dir/gost.tgz"; then
+    log_err "Failed to download gost (network/proxy). Check the network, or download it from ${base} manually and put it at /usr/local/bin/gost."
+    rm -rf "$dir"; return 1
   fi
-  if ! bash "$_gi" --install; then
-    log_err "The gost installer failed. Check its output or install gost manually."
-    rm -f "$_gi" 2>/dev/null || true
-    return 1
+  if ! echo "$sum  $dir/gost.tgz" | sha256sum -c --status; then
+    log_err "The gost package failed verification (it differs from the official release). Nothing was installed."
+    rm -rf "$dir"; return 1
   fi
-  rm -f "$_gi" 2>/dev/null || true
+  if ! { tar -xzf "$dir/gost.tgz" -C "$dir" gost && mkdir -p /usr/local/bin && install -m 755 "$dir/gost" /usr/local/bin/gost; }; then
+    log_err "Failed to unpack or install gost."; rm -rf "$dir"; return 1
+  fi
+  rm -rf "$dir"; hash -r
   if ! command -v gost &>/dev/null; then
-    log_err "gost command not found after installation. Please check your PATH variable or the script output."
+    log_err "gost is in /usr/local/bin, but PATH does not find it."
     return 1
   fi
   _mark_dep_installed gost
@@ -292,7 +300,7 @@ ensure_cmd_gost() {
   command -v gost &>/dev/null && return 0
   log_warn "Netns mode requires 'gost' as a SOCKS5 server."
   local yn=""
-  read -rp "Install gost now using the official script? [Y/n]: " yn || yn=""
+  read -rp "Install gost v${GOST_VER}? [Y/n]: " yn || yn=""
   [[ "$yn" =~ ^[nN]$ ]] && { log_err "User cancelled installation. Netns mode cannot be started."; return 1; }
   _install_gost_now
 }

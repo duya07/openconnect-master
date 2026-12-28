@@ -262,26 +262,34 @@ ensure_pkg_openconnect() { command -v openconnect &>/dev/null || { _pkg_install 
 ensure_pkg_ocproxy()     { command -v ocproxy     &>/dev/null || { _pkg_install ocproxy; command -v ocproxy &>/dev/null || { log_err "安装 ocproxy 失败"; exit 1; }; _mark_dep_installed ocproxy; log "ocproxy 已安装（记为本脚本安装）"; }; }
 ensure_pkg_iptables()    { command -v iptables    &>/dev/null || { _pkg_install iptables; command -v iptables &>/dev/null || { log_err "安装 iptables 失败"; exit 1; }; log "iptables 就绪"; }; }
 ensure_cmd_ss()          { command -v ss &>/dev/null || { _pkg_install iproute2 || _pkg_install iproute; log "iproute2 就绪"; }; }
+# gost 固定版本：从 GitHub release 下载本机架构的包，sha256（取自该版本的 checksums.txt）对得上才安装
+GOST_VER=3.2.6
 _install_gost_now() { # 只负责装，不询问（询问交给调用方，避免重复提问）
-  log_info "正在使用官方脚本安装 gost..."
+  local arch="" sum="" dir="" base="https://github.com/go-gost/gost/releases"
+  case "$(uname -m)" in
+    x86_64|amd64)  arch=amd64; sum=b39037b0380ea001fb3c0c28441c2e10bfc694f90682739a65b53e55dce5238b ;;
+    aarch64|arm64) arch=arm64; sum=f674c8f4a033dc1dfd4f0d5e9602fbe5b0d0f81307bf3794f44b5b5d6d622eae ;;
+    armv7*|armv8l) arch=armv7; sum=d0a2c0c3c8ac9ef0a7f8fc0fb1f75d1b5dec98c17d5d8680380d270f6358176e ;;
+    i[3-6]86)      arch=386;   sum=864245010eff01d509b70ddd4d13cfcd44bdb683bd09f64bb294dcf4f02724df ;;
+    *) log_err "没有适合本机架构（$(uname -m)）的 gost 安装包。请到 ${base} 手动下载，放到 /usr/local/bin/gost。"; return 1 ;;
+  esac
+  log_info "正在下载 gost v${GOST_VER}（${arch}）..."
   if ! command -v curl &>/dev/null; then _pkg_install curl; fi
-  # 不能写成 `bash <(curl ...) --install || {...}`：进程替换里的失败不会被 `||` 捕获——
-  # curl 因 DNS/网络/404 失败时 bash 只是读到空输入、正常退出 0，那个失败分支是死代码，
-  # 真正的失败要等下面的 command -v 才发现（而且提示会指向 PATH 而非网络）。先落盘再执行。
-  local _gi="/tmp/oc_gost_install.$$.sh"
-  if ! "$CURL_CMD" -fsSL "https://github.com/go-gost/gost/raw/master/install.sh" -o "$_gi"; then
-    log_err "下载 gost 安装脚本失败（网络/代理/404），请检查网络或手动安装。"
-    rm -f "$_gi" 2>/dev/null || true
-    return 1
+  dir=$(mktemp -d) || { log_err "无法创建临时目录。"; return 1; }
+  if ! "$CURL_CMD" -fsSL "${base}/download/v${GOST_VER}/gost_${GOST_VER}_linux_${arch}.tar.gz" -o "$dir/gost.tgz"; then
+    log_err "下载 gost 失败（网络/代理），请检查网络，或到 ${base} 手动下载，放到 /usr/local/bin/gost。"
+    rm -rf "$dir"; return 1
   fi
-  if ! bash "$_gi" --install; then
-    log_err "gost 安装脚本执行失败，请检查脚本输出或手动安装。"
-    rm -f "$_gi" 2>/dev/null || true
-    return 1
+  if ! echo "$sum  $dir/gost.tgz" | sha256sum -c --status; then
+    log_err "gost 安装包校验不通过（内容和官方发布的不一致），没有安装。"
+    rm -rf "$dir"; return 1
   fi
-  rm -f "$_gi" 2>/dev/null || true
+  if ! { tar -xzf "$dir/gost.tgz" -C "$dir" gost && mkdir -p /usr/local/bin && install -m 755 "$dir/gost" /usr/local/bin/gost; }; then
+    log_err "gost 解压或安装失败。"; rm -rf "$dir"; return 1
+  fi
+  rm -rf "$dir"; hash -r
   if ! command -v gost &>/dev/null; then
-    log_err "gost 安装后仍未找到命令，请检查 PATH 环境变量或脚本输出。"
+    log_err "gost 已装到 /usr/local/bin，但 PATH 里找不到它。"
     return 1
   fi
   _mark_dep_installed gost
@@ -292,7 +300,7 @@ ensure_cmd_gost() {
   command -v gost &>/dev/null && return 0
   log_warn "Netns 模式需要 'gost' 作为 SOCKS5 服务器。"
   local yn=""
-  read -rp "是否立即使用官方脚本自动安装 gost? [Y/n]: " yn || yn=""
+  read -rp "是否立即安装 gost v${GOST_VER}? [Y/n]: " yn || yn=""
   [[ "$yn" =~ ^[nN]$ ]] && { log_err "用户取消安装，Netns 模式无法启动。"; return 1; }
   _install_gost_now
 }
