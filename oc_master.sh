@@ -703,30 +703,99 @@ EOT
   local c
   while true; do
     clear 2>/dev/null || true; title "🔐 管理 VPN 账户 ($ACCOUNTS_FILE)"; sep
-    accounts_list   # v8：列表不再显示密码列
-    sep; echo "  1) 添加  2) 删除  3) 返回"; read -rp "选择 [1-3]: " c || { echo; log_info "标准输入已结束，返回。"; return 0; }
+    accounts_list
+    sep; echo "  1) 添加  2) 修改  3) 设为默认"; echo "  4) 删除  0) 返回"
+    read -rp "选择 [0-4]: " c || { echo; log_info "标准输入已结束，返回。"; return 0; }
     case "$c" in
       1) read -rp "显示名: " d; read -rp "用户: " u; IFS= read -rsp "密码: " p; echo; read -rp "主机: " h; read -rp "认证组(可选): " g; read -rp "协议(可选，留空=用设置里的全局协议；anyconnect/pulse/nc/gp/fortinet/array): " pr
-         case "${pr:-}" in ""|anyconnect|pulse|nc|gp|fortinet|array) ;; *) log_err "未知协议：$pr"; read -n1 -s -p "按任意键继续"; continue;; esac
-         [ -z "$d" ] || [ -z "$u" ] || [ -z "$p" ] || [ -z "$h" ] && { log_err "必填项不能为空"; read -n1 -s -p "按任意键继续"; continue; }
+         case "${pr:-}" in ""|anyconnect|pulse|nc|gp|fortinet|array) ;; *) log_err "未知协议：$pr"; _pause "按任意键继续"; continue;; esac
+         [ -z "$d" ] || [ -z "$u" ] || [ -z "$p" ] || [ -z "$h" ] && { log_err "必填项不能为空"; _pause "按任意键继续"; continue; }
          # 账户文件用 | 分字段（cut -d'|'），任一字段含 | 都会错位（密码 pa|ss 会被读成 pa）
-         case "$d$u$p$h$g$pr" in *"|"*) log_err "任何字段都不能包含 | 字符"; read -n1 -s -p "按任意键继续"; continue;; esac
-         echo "$d|$u|$p|$h|$g${pr:+|$pr}" >> "$ACCOUNTS_FILE"; chmod 600 "$ACCOUNTS_FILE" || true; log "已添加 $d"; read -n1 -s -p "按任意键继续";;
-      2) # 运行中删账户会改变序号：崩溃重启按序号重新载入时会连错账户
-         if svc_active || is_vpn_running; then log_err "VPN 正在运行，先停止再删除账户。"; read -n1 -s -p "按任意键继续"; continue; fi
-         mapfile -t A < <(grep -vE '^\s*#|^\s*$' "$ACCOUNTS_FILE"); [ ${#A[@]} -eq 0 ] && { log_info "无账户"; sleep 1; continue; }
-         read -rp "输入要删除的序号: " i; [[ "$i" =~ ^[0-9]+$ ]] && [ "$i" -ge 1 ] && [ "$i" -le "${#A[@]}" ] || { log_err "无效序号"; continue; }
-         # 按"过滤后列表里的第 i 条"精确删除一行。原先用 grep -vF 删整行字符串有两个坑：
-         # ① 删最后一条时 grep 没有输出、返回 1，`&& mv` 于是不执行——文件原样没动却照样
-         #    打印"已删除"（假成功），还留下一个 .tmp；② 两条账户内容完全相同时会被一起删掉。
-         if ! awk -v n="$i" 'BEGIN{k=0} /^[[:space:]]*#/ || /^[[:space:]]*$/ {print; next} {k++; if (k!=n) print}' "$ACCOUNTS_FILE" > "${ACCOUNTS_FILE}.tmp"; then
-           log_err "删除失败：无法写入临时文件。"; rm -f "${ACCOUNTS_FILE}.tmp"; read -n1 -s -p "按任意键继续"; continue
-         fi
-         mv "${ACCOUNTS_FILE}.tmp" "$ACCOUNTS_FILE"; chmod 600 "$ACCOUNTS_FILE" || true; log "已删除"; _account_after_delete "$i"; read -n1 -s -p "按任意键继续";;
-      3) break;;
+         case "$d$u$p$h$g$pr" in *"|"*) log_err "任何字段都不能包含 | 字符"; _pause "按任意键继续"; continue;; esac
+         echo "$d|$u|$p|$h|$g${pr:+|$pr}" >> "$ACCOUNTS_FILE"; chmod 600 "$ACCOUNTS_FILE" || true; log "已添加 $d"; _pause "按任意键继续";;
+      2) _account_pick "要修改的序号（回车返回）: " || continue
+         account_edit "$ACC_PICK" || true; _pause "按任意键继续";;
+      3) _account_pick "要设为默认的序号（回车返回）: " || continue
+         account_set_default "$ACC_PICK"; _pause "按任意键继续";;
+      4) # 运行中删账户会改变序号：崩溃重启按序号重新载入时会连错账户
+         if svc_active || is_vpn_running; then log_err "VPN 正在运行，先停止再删除账户。"; _pause "按任意键继续"; continue; fi
+         _account_pick "要删除的序号（回车返回）: " || continue
+         if _account_rewrite "$ACC_PICK"; then log "已删除"; _account_after_delete "$ACC_PICK"
+         else log_err "删除失败：无法写入临时文件。"; fi; _pause "按任意键继续";;
+      0) break;;
       *) log_err "无效选项"; sleep 1;;
     esac
   done
+}
+# 让用户选一个账户 → ACC_PICK；没有账户、直接回车或序号不对时返回 1。$1=提示
+_account_pick() {
+  local n; n=$(accounts_count); ACC_PICK=""
+  [ "$n" -gt 0 ] || { log_info "无账户"; sleep 1; return 1; }
+  read -rp "$1" ACC_PICK || return 1
+  [ -n "$ACC_PICK" ] || return 1
+  [[ "$ACC_PICK" =~ ^[1-9][0-9]{0,5}$ ]] && [ "$ACC_PICK" -le "$n" ] || { log_err "无效序号"; _pause "按任意键继续"; return 1; }
+}
+# 改写第 $1 个账户那一行为 $2；不给 $2 就是删掉它。其它行逐字节不变，目标行原有的行尾回车也保留
+# 先写同目录的 600 临时文件再替换。不把内容传给 awk / sed：密码会出现在进程参数里
+_account_rewrite() {
+  local LC_ALL=C k=0 ok=1 l nl cr tmp
+  tmp=$(mktemp "${ACCOUNTS_FILE}.XXXXXX") || return 1
+  while :; do
+    nl=$'\n'; IFS= read -r l || { [ -n "$l" ] || break; nl=""; }
+    if ! [[ "$l" =~ ^[[:space:]]*(#|$) ]]; then
+      k=$((k+1))
+      if [ "$k" = "$1" ]; then
+        [ $# -ge 2 ] || continue
+        cr=""; [[ "$l" != *$'\r' ]] || cr=$'\r'
+        l="$2$cr"
+      fi
+    fi
+    printf '%s%s' "$l" "$nl" 2>/dev/null || { ok=0; break; }
+  done < "$ACCOUNTS_FILE" > "$tmp"
+  if [ $ok = 1 ] && chmod 600 "$tmp" && mv -f "$tmp" "$ACCOUNTS_FILE"; then return 0; fi
+  rm -f "$tmp"; return 1
+}
+# 带原值的提问 → ASK。回车＝不变；$3=1 时输入 - 清空，否则不接受。$1=名称 $2=原值
+_ask_keep() {
+  while :; do
+    read -rp "$1 [${2:-空}]: " ASK || { echo; return 1; }
+    case "$ASK" in
+      "") ASK=$2 ;;
+      -) [ "${3:-0}" = 1 ] || { log_err "这一项不能清空。"; continue; }; ASK="" ;;
+    esac
+    return 0
+  done
+}
+account_edit() {
+  local n="$1" d u p h g pr nd nu np="" nh ng npr use
+  IFS='|' read -r d u p h g pr < <(_accounts_lines | sed -n "${n}p") || true
+  echo "直接回车＝不变；认证组、协议输入 - ＝清空。"
+  _ask_keep "显示名" "$d" || return 1; nd=$ASK
+  _ask_keep "用户名" "$u" || return 1; nu=$ASK
+  while :; do
+    IFS= read -rsp "密码（不变）: " np || { echo; return 1; }
+    echo; [ "$np" = - ] || break; log_err "这一项不能清空。"
+  done
+  np=${np:-$p}
+  _ask_keep "主机" "$h" || return 1; nh=$ASK
+  _ask_keep "认证组" "$g" 1 || return 1; ng=$ASK
+  _ask_keep "协议" "$pr" 1 || return 1; npr=$ASK
+  if [ "$nd|$nu|$np|$nh|$ng|$npr" = "$d|$u|$p|$h|$g|$pr" ]; then echo "没有改动。"; return 0; fi
+  case "$npr" in ""|anyconnect|pulse|nc|gp|fortinet|array) ;; *) log_err "未知协议：$npr"; echo "   可用：anyconnect pulse nc gp fortinet array"; return 1 ;; esac
+  [ -n "$nd" ] && [ -n "$nu" ] && [ -n "$np" ] && [ -n "$nh" ] || { log_err "必填项不能为空"; return 1; }
+  case "$nd$nu$np$nh$ng" in *"|"*) log_err "任何字段都不能包含 | 字符"; return 1 ;; esac
+  _account_rewrite "$n" "$nd|$nu|$np|$nh|$ng${npr:+|$npr}" || { log_err "修改失败：无法写入临时文件。"; return 1; }
+  log "已修改：$nd"
+  svc_active || is_vpn_running || return 0
+  use=$(sed -n 's/^ACCOUNT_INDEX=//p' "$STATE_FILE" 2>/dev/null || true)
+  if ! [[ "$use" =~ ^[0-9]+$ ]] || [ $((use + 1)) = "$n" ]; then echo "重启后生效（ocm restart）。"; fi
+}
+account_set_default() {
+  local old; settings_load; old=${CFG[ACCOUNT]}
+  if [ "$old" != "$1" ]; then CFG[ACCOUNT]=$1; settings_save; _cfg_ev ACCOUNT "$old" "$1"; fi
+  log "默认账户：$(account_field "$1" 1)"
+  [ "$old" != "$1" ] && { svc_active || is_vpn_running; } || return 0
+  echo "重启后生效（ocm restart）。"
 }
 # 删除第 $1 个账户后，让默认账户仍指向原来那一个；删的正是默认账户就改为第 1 个
 _account_after_delete() {
@@ -789,7 +858,7 @@ SET_NEEDS_RESTART=" ACCOUNT MODE PROTOCOL DATA_CHANNEL RECONNECT_TIMEOUT MTU OC_
 
 _set_help() {
   case "$1" in
-    ACCOUNT) echo "使用账户文件（${ACCOUNTS_FILE}）里的第几个账户。账户的增删在主菜单「管理 VPN 账户」。";;
+    ACCOUNT) echo "使用账户文件（${ACCOUNTS_FILE}）里的第几个账户。账户的增删改在主菜单「管理 VPN 账户」。";;
     MODE) cat <<'EOT'
 netns   ：VPN 关在独立网络命名空间里，对外提供 SOCKS5 / HTTP 代理；本机 SSH 与其他服务完全不受影响。
           适合"只让部分程序走学校/公司网络"。需要 gost（SOCKS5 服务端）与 socat 或 iptables。
@@ -1020,13 +1089,16 @@ account_load() {
   return 0
 }
 accounts_list() {
-  local n=0 name user host grp proto
+  local n=0 def star=0 m name user host grp proto
   [ -f "$ACCOUNTS_FILE" ] || { echo "  （账户文件不存在：$ACCOUNTS_FILE）"; return 0; }
+  def=$(settings_load; printf '%s' "${CFG[ACCOUNT]}")   # 在子 shell 里读：不冲掉「只改本次」的值，★ 只表示已保存的默认账户
   while IFS='|' read -r name user _ host grp proto; do
-    n=$((n+1)); printf '  %d) %s  用户:%s  主机:%s%s%s\n' "$n" "$name" "$user" "$host" \
+    n=$((n+1)); m="  "; [ "$n" != "$def" ] || { m="★ "; star=1; }
+    printf '%s%d) %s  用户:%s\n     主机:%s%s%s\n' "$m" "$n" "$name" "$user" "$host" \
       "${grp:+  认证组:$grp}" "${proto:+  协议:$proto}"
   done < <(_accounts_lines)
   [ $n -gt 0 ] || echo "  （无账户）"
+  [ $star = 0 ] || echo "★ 是默认账户"
 }
 gw_host_of() { local h; h=$(account_field "$1" 4 2>/dev/null || true); h=${h#https://}; h=${h#http://}; h=${h%%/*}; h=${h%%:*}; printf '%s' "$h"; }
 

@@ -703,30 +703,99 @@ EOT
   local c
   while true; do
     clear 2>/dev/null || true; title "🔐 Manage VPN Accounts ($ACCOUNTS_FILE)"; sep
-    accounts_list   # v8: the list no longer shows the password column
-    sep; echo "  1) Add  2) Delete  3) Back"; read -rp "Select [1-3]: " c || { echo; log_info "Standard input ended, returning."; return 0; }
+    accounts_list
+    sep; echo "  1) Add  2) Edit  3) Set default"; echo "  4) Delete  0) Back"
+    read -rp "Select [0-4]: " c || { echo; log_info "Standard input ended, returning."; return 0; }
     case "$c" in
       1) read -rp "Display name: " d; read -rp "Username: " u; IFS= read -rsp "Password: " p; echo; read -rp "Host: " h; read -rp "Auth group (optional): " g; read -rp "Protocol (optional, empty = global protocol from settings; anyconnect/pulse/nc/gp/fortinet/array): " pr
-         case "${pr:-}" in ""|anyconnect|pulse|nc|gp|fortinet|array) ;; *) log_err "Unknown protocol: $pr"; read -n1 -s -p "Press any key to continue"; continue;; esac
-         [ -z "$d" ] || [ -z "$u" ] || [ -z "$p" ] || [ -z "$h" ] && { log_err "Required fields cannot be empty"; read -n1 -s -p "Press any key to continue"; continue; }
+         case "${pr:-}" in ""|anyconnect|pulse|nc|gp|fortinet|array) ;; *) log_err "Unknown protocol: $pr"; _pause "Press any key to continue"; continue;; esac
+         [ -z "$d" ] || [ -z "$u" ] || [ -z "$p" ] || [ -z "$h" ] && { log_err "Required fields cannot be empty"; _pause "Press any key to continue"; continue; }
          # The accounts file separates fields with | (cut -d'|'); any field containing | shifts the fields (password pa|ss would be read as pa)
-         case "$d$u$p$h$g$pr" in *"|"*) log_err "No field may contain the | character"; read -n1 -s -p "Press any key to continue"; continue;; esac
-         echo "$d|$u|$p|$h|$g${pr:+|$pr}" >> "$ACCOUNTS_FILE"; chmod 600 "$ACCOUNTS_FILE" || true; log "Added $d"; read -n1 -s -p "Press any key to continue";;
-      2) # Deleting while running shifts the indexes: a restart after a crash reloads by index and would use the wrong account
-         if svc_active || is_vpn_running; then log_err "The VPN is running. Stop it before deleting an account."; read -n1 -s -p "Press any key to continue"; continue; fi
-         mapfile -t A < <(grep -vE '^\s*#|^\s*$' "$ACCOUNTS_FILE"); [ ${#A[@]} -eq 0 ] && { log_info "No accounts found"; sleep 1; continue; }
-         read -rp "Enter the number to delete: " i; [[ "$i" =~ ^[0-9]+$ ]] && [ "$i" -ge 1 ] && [ "$i" -le "${#A[@]}" ] || { log_err "Invalid number"; continue; }
-         # Delete exactly one line by "the i-th entry of the filtered list". The old grep -vF on the whole line had two pitfalls:
-         # (1) when deleting the last entry grep prints nothing and returns 1, so `&& mv` does not run - the file is untouched yet
-         #    "Deleted" is printed anyway (fake success), leaving a .tmp behind; (2) two identical account lines would both be deleted.
-         if ! awk -v n="$i" 'BEGIN{k=0} /^[[:space:]]*#/ || /^[[:space:]]*$/ {print; next} {k++; if (k!=n) print}' "$ACCOUNTS_FILE" > "${ACCOUNTS_FILE}.tmp"; then
-           log_err "Delete failed: cannot write the temporary file."; rm -f "${ACCOUNTS_FILE}.tmp"; read -n1 -s -p "Press any key to continue"; continue
-         fi
-         mv "${ACCOUNTS_FILE}.tmp" "$ACCOUNTS_FILE"; chmod 600 "$ACCOUNTS_FILE" || true; log "Deleted"; _account_after_delete "$i"; read -n1 -s -p "Press any key to continue";;
-      3) break;;
+         case "$d$u$p$h$g$pr" in *"|"*) log_err "No field may contain the | character"; _pause "Press any key to continue"; continue;; esac
+         echo "$d|$u|$p|$h|$g${pr:+|$pr}" >> "$ACCOUNTS_FILE"; chmod 600 "$ACCOUNTS_FILE" || true; log "Added $d"; _pause "Press any key to continue";;
+      2) _account_pick "Number to edit (Enter = back): " || continue
+         account_edit "$ACC_PICK" || true; _pause "Press any key to continue";;
+      3) _account_pick "Number to make default (Enter = back): " || continue
+         account_set_default "$ACC_PICK"; _pause "Press any key to continue";;
+      4) # Deleting while running shifts the indexes: a restart after a crash reloads by index and would use the wrong account
+         if svc_active || is_vpn_running; then log_err "The VPN is running. Stop it before deleting an account."; _pause "Press any key to continue"; continue; fi
+         _account_pick "Number to delete (Enter = back): " || continue
+         if _account_rewrite "$ACC_PICK"; then log "Deleted"; _account_after_delete "$ACC_PICK"
+         else log_err "Delete failed: cannot write the temporary file."; fi; _pause "Press any key to continue";;
+      0) break;;
       *) log_err "Invalid option"; sleep 1;;
     esac
   done
+}
+# Let the user pick an account -> ACC_PICK; returns 1 with no accounts, on a bare Enter or a wrong number. $1=prompt
+_account_pick() {
+  local n; n=$(accounts_count); ACC_PICK=""
+  [ "$n" -gt 0 ] || { log_info "No accounts found"; sleep 1; return 1; }
+  read -rp "$1" ACC_PICK || return 1
+  [ -n "$ACC_PICK" ] || return 1
+  [[ "$ACC_PICK" =~ ^[1-9][0-9]{0,5}$ ]] && [ "$ACC_PICK" -le "$n" ] || { log_err "Invalid number"; _pause "Press any key to continue"; return 1; }
+}
+# Replace the line of account $1 with $2; without $2 it is deleted. Other lines stay byte for byte, and a trailing carriage return on the target line is kept
+# Written to a 600 temporary file in the same directory, then swapped in. The content is not passed to awk / sed: the password would show up in process arguments
+_account_rewrite() {
+  local LC_ALL=C k=0 ok=1 l nl cr tmp
+  tmp=$(mktemp "${ACCOUNTS_FILE}.XXXXXX") || return 1
+  while :; do
+    nl=$'\n'; IFS= read -r l || { [ -n "$l" ] || break; nl=""; }
+    if ! [[ "$l" =~ ^[[:space:]]*(#|$) ]]; then
+      k=$((k+1))
+      if [ "$k" = "$1" ]; then
+        [ $# -ge 2 ] || continue
+        cr=""; [[ "$l" != *$'\r' ]] || cr=$'\r'
+        l="$2$cr"
+      fi
+    fi
+    printf '%s%s' "$l" "$nl" 2>/dev/null || { ok=0; break; }
+  done < "$ACCOUNTS_FILE" > "$tmp"
+  if [ $ok = 1 ] && chmod 600 "$tmp" && mv -f "$tmp" "$ACCOUNTS_FILE"; then return 0; fi
+  rm -f "$tmp"; return 1
+}
+# Ask with the current value shown -> ASK. Enter = unchanged; with $3=1 a - clears it, otherwise - is refused. $1=label $2=current value
+_ask_keep() {
+  while :; do
+    read -rp "$1 [${2:-empty}]: " ASK || { echo; return 1; }
+    case "$ASK" in
+      "") ASK=$2 ;;
+      -) [ "${3:-0}" = 1 ] || { log_err "This field cannot be cleared."; continue; }; ASK="" ;;
+    esac
+    return 0
+  done
+}
+account_edit() {
+  local n="$1" d u p h g pr nd nu np="" nh ng npr use
+  IFS='|' read -r d u p h g pr < <(_accounts_lines | sed -n "${n}p") || true
+  echo "Enter = keep; - clears group or protocol."
+  _ask_keep "Display name" "$d" || return 1; nd=$ASK
+  _ask_keep "Username" "$u" || return 1; nu=$ASK
+  while :; do
+    IFS= read -rsp "Password (unchanged): " np || { echo; return 1; }
+    echo; [ "$np" = - ] || break; log_err "This field cannot be cleared."
+  done
+  np=${np:-$p}
+  _ask_keep "Host" "$h" || return 1; nh=$ASK
+  _ask_keep "Auth group" "$g" 1 || return 1; ng=$ASK
+  _ask_keep "Protocol" "$pr" 1 || return 1; npr=$ASK
+  if [ "$nd|$nu|$np|$nh|$ng|$npr" = "$d|$u|$p|$h|$g|$pr" ]; then echo "Nothing changed."; return 0; fi
+  case "$npr" in ""|anyconnect|pulse|nc|gp|fortinet|array) ;; *) log_err "Unknown protocol: $npr"; echo "   Use: anyconnect pulse nc gp fortinet array"; return 1 ;; esac
+  [ -n "$nd" ] && [ -n "$nu" ] && [ -n "$np" ] && [ -n "$nh" ] || { log_err "Required fields cannot be empty"; return 1; }
+  case "$nd$nu$np$nh$ng" in *"|"*) log_err "No field may contain the | character"; return 1 ;; esac
+  _account_rewrite "$n" "$nd|$nu|$np|$nh|$ng${npr:+|$npr}" || { log_err "Edit failed: cannot write the temporary file."; return 1; }
+  log "Changed: $nd"
+  svc_active || is_vpn_running || return 0
+  use=$(sed -n 's/^ACCOUNT_INDEX=//p' "$STATE_FILE" 2>/dev/null || true)
+  if ! [[ "$use" =~ ^[0-9]+$ ]] || [ $((use + 1)) = "$n" ]; then echo "Takes effect after a restart (ocm restart)."; fi
+}
+account_set_default() {
+  local old; settings_load; old=${CFG[ACCOUNT]}
+  if [ "$old" != "$1" ]; then CFG[ACCOUNT]=$1; settings_save; _cfg_ev ACCOUNT "$old" "$1"; fi
+  log "Default account: $(account_field "$1" 1)"
+  [ "$old" != "$1" ] && { svc_active || is_vpn_running; } || return 0
+  echo "Takes effect after a restart (ocm restart)."
 }
 # After deleting account $1, keep the default pointing at the same account; if the default itself was deleted, use the first
 _account_after_delete() {
@@ -789,7 +858,7 @@ SET_NEEDS_RESTART=" ACCOUNT MODE PROTOCOL DATA_CHANNEL RECONNECT_TIMEOUT MTU OC_
 
 _set_help() {
   case "$1" in
-    ACCOUNT) echo "Which account in the accounts file (${ACCOUNTS_FILE}) to use. Accounts are added/removed via [Manage VPN accounts] in the main menu.";;
+    ACCOUNT) echo "Which account in the accounts file (${ACCOUNTS_FILE}) to use. Accounts are added, edited and removed via [Manage VPN accounts] in the main menu.";;
     MODE) cat <<'EOT'
 netns   : the VPN is confined to a separate network namespace and exposed as a SOCKS5 / HTTP proxy; local SSH and other services are completely unaffected.
           Suits "only some programs should go through the school/company network". Needs gost (SOCKS5 server) plus socat or iptables.
@@ -1020,13 +1089,16 @@ account_load() {
   return 0
 }
 accounts_list() {
-  local n=0 name user host grp proto
+  local n=0 def star=0 m name user host grp proto
   [ -f "$ACCOUNTS_FILE" ] || { echo "  (accounts file does not exist: $ACCOUNTS_FILE)"; return 0; }
+  def=$(settings_load; printf '%s' "${CFG[ACCOUNT]}")   # read in a subshell: values set for this start only stay untouched, and ★ always means the saved default
   while IFS='|' read -r name user _ host grp proto; do
-    n=$((n+1)); printf '  %d) %s  user:%s  host:%s%s%s\n' "$n" "$name" "$user" "$host" \
+    n=$((n+1)); m="  "; [ "$n" != "$def" ] || { m="★ "; star=1; }
+    printf '%s%d) %s  user:%s\n     host:%s%s%s\n' "$m" "$n" "$name" "$user" "$host" \
       "${grp:+  group:$grp}" "${proto:+  protocol:$proto}"
   done < <(_accounts_lines)
   [ $n -gt 0 ] || echo "  (no accounts)"
+  [ $star = 0 ] || echo "★ = default account"
 }
 gw_host_of() { local h; h=$(account_field "$1" 4 2>/dev/null || true); h=${h#https://}; h=${h#http://}; h=${h%%/*}; h=${h%%:*}; printf '%s' "$h"; }
 
