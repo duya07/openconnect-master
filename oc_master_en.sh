@@ -712,7 +712,8 @@ EOT
          [ -z "$d" ] || [ -z "$u" ] || [ -z "$p" ] || [ -z "$h" ] && { log_err "Required fields cannot be empty"; _pause "Press any key to continue"; continue; }
          # The accounts file separates fields with | (cut -d'|'); any field containing | shifts the fields (password pa|ss would be read as pa)
          case "$d$u$p$h$g$pr" in *"|"*) log_err "No field may contain the | character"; _pause "Press any key to continue"; continue;; esac
-         echo "$d|$u|$p|$h|$g${pr:+|$pr}" >> "$ACCOUNTS_FILE"; chmod 600 "$ACCOUNTS_FILE" || true; log "Added $d"; _pause "Press any key to continue";;
+         # Add the missing newline at the end first, or the new account would be glued to the last line
+         { [ -z "$(tail -c 1 "$ACCOUNTS_FILE")" ] || echo; echo "$d|$u|$p|$h|$g${pr:+|$pr}"; } >> "$ACCOUNTS_FILE"; chmod 600 "$ACCOUNTS_FILE" || true; log "Added $d"; _pause "Press any key to continue";;
       2) _account_pick "Number to edit (Enter = back): " || continue
          account_edit "$ACC_PICK" || true; _pause "Press any key to continue";;
       3) _account_pick "Number to make default (Enter = back): " || continue

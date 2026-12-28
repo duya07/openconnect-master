@@ -53,6 +53,17 @@ S=$(sha256sum < /small/acc); lib 'ACCOUNTS_FILE=/small/acc; _account_rewrite 1 "
 check_has "磁盘写满：返回失败" "rc=1" "$(cat /tmp/o)"; check_eq "磁盘写满：原文件不动" "$S" "$(sha256sum < /small/acc)"
 check_eq "磁盘写满：不留临时文件" "acc fill" "$(ls /small | tr '\n' ' ' | sed 's/ $//')"
 
+# 添加：文件末尾没有换行时先补一个，原有内容逐字节不变
+add_b() { ui manage_accounts '1\nB\nu2\np2\nb.example.com\n\n\nx0\n'; }
+i=0; for k in '' '\r\n# 结尾是注释' '\nC|u3|p3|c.example.com|\r'; do
+  printf "# note\\r\\nA|u1|p1|a.example.com|$k" > "$ACC"; cp "$ACC" /tmp/before; add_b; i=$((i+1))
+  check "添加，末尾没有换行（第 $i 种）：只补一个换行再追加" cmp <(cat /tmp/before; printf '\nB|u2|p2|b.example.com|\n') "$ACC"
+done
+printf 'A|u1|p1|a.example.com|' > "$ACC"; add_b
+check_eq "添加，末尾没有换行：两个账户都读得出" "a.example.com u1 p1/b.example.com u2 p2/" "$(for i in 1 2; do lib "account_load $i"'; printf "%s %s %s/" "$VPN_HOST" "$VPN_USER" "$VPN_PASS"'; done)"
+printf 'A|u1|p1|a.example.com|\n' > "$ACC"; add_b; check "添加，末尾有换行：不多出空行" cmp <(printf 'A|u1|p1|a.example.com|\nB|u2|p2|b.example.com|\n') "$ACC"
+: > "$ACC"; add_b; check "添加，空文件：第一行不是空行" cmp <(printf 'B|u2|p2|b.example.com|\n') "$ACC"
+
 # 默认账户与列表
 three() { accounts 'A|u1|p1|a.example.com|' 'B|u2|p2|b.example.com|g2|nc' 'C|u3|p3|c.example.com|'; settings 'ACCOUNT=1' 'SOCKS_PORT=8585'; }
 three; ui manage_accounts '3\n2\nx0\n'

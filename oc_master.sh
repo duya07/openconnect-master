@@ -712,7 +712,8 @@ EOT
          [ -z "$d" ] || [ -z "$u" ] || [ -z "$p" ] || [ -z "$h" ] && { log_err "必填项不能为空"; _pause "按任意键继续"; continue; }
          # 账户文件用 | 分字段（cut -d'|'），任一字段含 | 都会错位（密码 pa|ss 会被读成 pa）
          case "$d$u$p$h$g$pr" in *"|"*) log_err "任何字段都不能包含 | 字符"; _pause "按任意键继续"; continue;; esac
-         echo "$d|$u|$p|$h|$g${pr:+|$pr}" >> "$ACCOUNTS_FILE"; chmod 600 "$ACCOUNTS_FILE" || true; log "已添加 $d"; _pause "按任意键继续";;
+         # 末尾没有换行时先补一个，否则新账户会接到上一行后面
+         { [ -z "$(tail -c 1 "$ACCOUNTS_FILE")" ] || echo; echo "$d|$u|$p|$h|$g${pr:+|$pr}"; } >> "$ACCOUNTS_FILE"; chmod 600 "$ACCOUNTS_FILE" || true; log "已添加 $d"; _pause "按任意键继续";;
       2) _account_pick "要修改的序号（回车返回）: " || continue
          account_edit "$ACC_PICK" || true; _pause "按任意键继续";;
       3) _account_pick "要设为默认的序号（回车返回）: " || continue
