@@ -157,7 +157,8 @@ Settings are stored in `/etc/oc-master/settings.conf` (`600`). Every item has a 
 | Daemon | Reconnect backoff `BACKOFF` | e.g. `5 30 60 120 300 600 900` | Retry interval sequence for network-type failures |
 | Daemon | Max reconnects per hour `MAX_PER_HOUR` | Number | Prevents frantic retrying when something goes wrong |
 | Daemon | Auth-failure pause threshold `AUTH_FAIL_PAUSE` | Number | Pause after this many consecutive authentication failures (a failure on the very first start stops immediately) |
-| Daemon | Soft-reconnect wait `DEGRADED_WAIT` | 30 / 60 / 90 / 180 seconds | How long the process may be running while the proxy stays unreachable before a reconnect is triggered |
+| Daemon | Soft-reconnect wait `DEGRADED_WAIT` | 30 / 60 / 90 / 180 seconds | How long the proxy may stay unreachable, with the process still running, before the first reconnect; if that does not help, further attempts follow after 5, 15, 30 and 60 minutes, then hourly, without counting towards `MAX_PER_HOUR` |
+| Daemon | Egress check `EGRESS_CHECK` | `auto` / `extra` / `off` | `auto`: probes a public test address if the VPN takes all traffic; if it only takes some networks, uses `EXTRA_PROBE_URL`, or checks nothing when that is empty. `extra`: only `EXTRA_PROBE_URL` (2xx / 3xx counts as working). `off`: no check |
 | Daemon | Planned restart `SESSION_RESTART` | `off` / `110m` / `1h50m` / bare number = minutes | Once the session reaches this length, log out and reconnect right away (minimum 10 minutes); changes apply immediately, no restart needed |
 | Daemon | Connect at boot `AUTOSTART` | `off` / `on` | Enables `ocm.service` to start at boot |
 | Logs | Diagnostic logs `WATCH` | `on` / `off` | `ocm-watch.service` |
@@ -183,7 +184,7 @@ ocm install-service | uninstall-service
 ocm -V | -h
 ```
 
-Exit codes: `0` success, `1` failure, `2` usage error, `3` already running / state conflict.
+Exit codes: `0` success, `1` failure, `2` usage error, `3` already running / state conflict, `4` logged in to the VPN but no internet access (the VPN stays up and keeps retrying in the background).
 
 ### 🔁 How Auto-Reconnect Works
 
@@ -374,6 +375,8 @@ ip netns exec ocm_vpn_space ss -lntp            # gost listens inside the netns
    - Stage shows `failed:auth`: wrong or rejected username/password; after verifying, run `ocm start` again (auto-reconnect has been paused to keep the account from being locked)
    - Check that the protocol matches the gateway (Settings → VPN protocol)
 
+   - `ocm start` says it is logged in but the internet cannot be reached (exit code 4): the account is fine, the VPN side is not passing traffic. Retries continue in the background and it works again as soon as traffic gets through; if this VPN is only meant for an internal network, set `EGRESS_CHECK` to `extra` and fill in `EXTRA_PROBE_URL`, or set it to `off`
+
 2. **Drops at a fixed interval**
    - Check the "session end timeline" in `ocm log report 7`. If the drops all fall at the same session length, it is usually the server's session limit, which the client cannot extend; auto-reconnect will reconnect within a few seconds
 
@@ -407,6 +410,9 @@ ip netns exec ocm_vpn_space ss -lntp            # gost listens inside the netns
 - 🔧 **Fixed**: an expired session (for example after a gateway restart) was treated as a wrong password and stopped the service for good after 3 times. It is now recognised as `session-expired` and reconnected; a wrong password on the first start still stops at once
 - 🔧 **Fixed**: the reconnect delay only ever grew across sessions, so after a while every drop meant waiting up to 15 minutes. It now starts over once a session has been stable for 300 seconds
 - 🔧 **Fixed**: in Default mode, if openconnect was killed hard (for example out of memory) the host was left without a default route and with the VPN's DNS, and stopping did not repair it. A copy is now saved before connecting and restored when openconnect exits, on stop, on the next start and when the service dies; old routes are not restored after a reboot
+- ✨ **New**: egress check `EGRESS_CHECK`. A tunnel used to count as connected as soon as it existed, even with no internet access, and was logged in again about every 3 minutes. `ocm start` now verifies the egress, says so if it does not work and ends with the new exit code `4` while the VPN stays up in the background; reconnect intervals grow from `DEGRADED_WAIT` to 1 hour and reset after recovery; the status page shows how long it has lasted and when the next attempt is due
+- 🔧 **Fixed**: a VPN that only pushes some networks (split tunnel) never connected in Netns mode, because the default route was required to go through the tunnel. Any route through the tunnel is now enough
+- 🔧 **Fixed**: with `iptables` port forwarding, the diagnostic service mistook a working proxy for one that is not listening and kept reconnecting it
 
 ### v8.2.0 (2026-11-13)
 

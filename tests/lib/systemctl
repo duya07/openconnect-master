@@ -30,6 +30,7 @@ case "$act" in
   enable)     : > "$S/$u.enabled"; [ $now = 0 ] || do_start "$u" ;;
   disable)    rm -f "$S/$u.enabled"; [ $now = 0 ] || do_stop "$u" ;;
   is-enabled) [ -e "$S/$u.enabled" ] && echo enabled || { echo disabled; exit 1; } ;;
-  is-active)  alive "$u" && echo active || { echo inactive; exit 3; } ;;
+  is-active)  [ "$u" = atd ] && { echo active; exit 0; }   # 免得脚本去联网装 at
+              alive "$u" && echo active || { echo inactive; exit 3; } ;;
   *)          exit 0 ;;
 esac

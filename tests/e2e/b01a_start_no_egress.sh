@@ -7,7 +7,8 @@ T0=$SECONDS; OUT=$(cl 'ocm start 2>&1'); RC=$?; T=$((SECONDS-T0))
 require "隧道本身已建立" session_up 1
 require "经代理确实访问不了公网" [ -z "$(via_proxy)" ]
 check_eq "退出码 4" 4 "$RC"
-check_has "说明能登录但出不了公网" "已登录 VPN，但访问不了公网。后台会继续重试，间隔逐步拉长到 1 小时。" "$OUT"
+check_has "说明能登录但出不了公网" "已登录 VPN，但访问不了公网。" "$OUT"
+check_has "说明后台会继续重试" "后台会继续重试，间隔逐步拉长到 1 小时。" "$OUT"
 check_has "给出下一步" "查原因：ocm doctor    放弃：ocm stop" "$OUT"
 check_lacks "不谎报已连接" "VPN 已连接" "$OUT"
 check "整个 start 在 45 秒内结束（用了 ${T}s）" [ "$T" -le 45 ]

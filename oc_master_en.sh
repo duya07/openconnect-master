@@ -402,6 +402,54 @@ _netns_vpn_probe() {
   return 1
 }
 
+# --- Egress check (shared by ocm start and the watch service) ---
+PROBE_URL=http://www.gstatic.com/generate_204; PROBE_URL2=http://cp.cloudflare.com/generate_204
+# Does the default route go through the tunnel? $1=run mode
+_tun_default() {
+  case "$1" in
+    netns)   "$IP_CMD" -n "$NETNS_NAME" -4 route show default 2>/dev/null | _gq 'dev tun' ;;
+    default) "$IP_CMD" -4 route show default 2>/dev/null | _gq "dev $OC_TUN_DEFAULT" ;;
+    *) return 1 ;;
+  esac
+}
+# Is there any route through the tunnel in the netns? The connected route of the interface's own subnet does not count: vpnc-script adds that one too, without the proto kernel mark,
+# so it is recognised as the most specific route containing the tunnel's own address. A larger pushed network (e.g. 10.0.0.0/8) that contains it still counts
+_tun_any() {
+  local own; own=$("$IP_CMD" -n "$NETNS_NAME" -4 -o addr show 2>/dev/null | awk '$2 ~ /^tun/ {split($4, a, "/"); print a[1]; exit}')
+  "$IP_CMD" -n "$NETNS_NAME" -4 route show 2>/dev/null | awk -v own="$own" '
+    function num(s,  a) { split(s, a, "."); return ((a[1]*256+a[2])*256+a[3])*256+a[4] }
+    / dev tun/ && !/ proto kernel/ {
+      if ($1 == "default") { n++; next }
+      sz = 2 ^ (32 - (split($1, p, "/") > 1 ? p[2] : 32))
+      if (own != "" && int(num(own)/sz) == int(num(p[1])/sz)) m++; else n++
+    }
+    END { exit !(n > 0 || m > 1) }'
+}
+# How to check the egress this time: public (public test address) / extra (extra probe URL) / none. $1=run mode $2=default route through the tunnel (1/0)
+egress_kind() {
+  local x=none; [ -z "${CFG[EXTRA_PROBE_URL]:-}" ] || x=extra
+  case "${CFG[EGRESS_CHECK]:-auto}" in
+    off)   echo none ;;
+    extra) echo "$x" ;;
+    *)     if [ "$1" = ocproxy ] || [ "$2" = 1 ]; then echo public; else echo "$x"; fi ;;
+  esac
+}
+# Probe once. Public requires 204 (captive pages usually answer 200) from either of two addresses; extra requires 2xx / 3xx. Status code and milliseconds go into EG_CODE / EG_MS
+# $1=public|extra $2=SOCKS5 address:port (empty = directly from this host) $3 $4=username, password $5=max seconds per address $6=deadline (optional)
+EG_CODE=""; EG_MS=0; EG_KIND=""
+egress_probe() {
+  local u out m r; local -a us=("$PROBE_URL" "$PROBE_URL2")
+  [ "$1" = extra ] && us=("${CFG[EXTRA_PROBE_URL]}")
+  EG_CODE=000; EG_MS=0
+  for u in "${us[@]}"; do
+    m=$5; if [ -n "${6:-}" ]; then r=$(( $6 - $(now_s) )); [ "$r" -gt 0 ] || return 1; [ "$r" -ge "$m" ] || m=$r; fi
+    out=$(_curl_socks "$2" "$3" "$4" -s -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 5 --max-time "$m" "$u" 2>/dev/null || true)
+    EG_CODE=${out%% *}; EG_CODE=${EG_CODE:-000}; EG_MS=$(awk -v t="${out##* }" 'BEGIN{printf "%d", t*1000}')
+    case "$1:$EG_CODE" in public:204|extra:[23]??) return 0 ;; esac
+  done
+  return 1
+}
+
 # --- IPv6 connectivity test ---
 test_netns_ipv6() {
   local test_passed=0
@@ -545,12 +593,12 @@ netns_write_resolv() {
 # With a DROP policy on the host FORWARD chain (common with Docker / ufw) the netns cannot get out, so allow the veth explicitly: all outbound, inbound only for established connections.
 # Tagged ocm-netns and deleted before being inserted, so repeated starts do not pile up; cleanup_netns removes them. IPv4 only
 _ns_forward() { # add|del
-  local -a out=(-i "$VETH_HOST" -m comment --comment ocm-netns -j ACCEPT)
-  local -a back=(-o "$VETH_HOST" -m conntrack --ctstate "ESTABLISHED,RELATED" -m comment --comment ocm-netns -j ACCEPT)
-  while "$IPTABLES_CMD" -w -D FORWARD "${out[@]}" 2>/dev/null; do :; done
-  while "$IPTABLES_CMD" -w -D FORWARD "${back[@]}" 2>/dev/null; do :; done
+  local -a r_out=(-i "$VETH_HOST" -m comment --comment ocm-netns -j ACCEPT)
+  local -a r_back=(-o "$VETH_HOST" -m conntrack --ctstate "ESTABLISHED,RELATED" -m comment --comment ocm-netns -j ACCEPT)
+  while "$IPTABLES_CMD" -w -D FORWARD "${r_out[@]}" 2>/dev/null; do :; done
+  while "$IPTABLES_CMD" -w -D FORWARD "${r_back[@]}" 2>/dev/null; do :; done
   [ "$1" = add ] || return 0
-  "$IPTABLES_CMD" -w -I FORWARD 1 "${out[@]}" && "$IPTABLES_CMD" -w -I FORWARD 1 "${back[@]}" && return 0
+  "$IPTABLES_CMD" -w -I FORWARD 1 "${r_out[@]}" && "$IPTABLES_CMD" -w -I FORWARD 1 "${r_back[@]}" && return 0
   ev "SUP netns-forward rule-failed"; return 0
 }
 setup_netns() {
@@ -709,6 +757,7 @@ SET_REGISTRY=(
   "MAX_PER_HOUR|int|12|6:6 times,12:12 times,30:30 times|Max reconnects per hour|Supervisor"
   "AUTH_FAIL_PAUSE|int|3|1:1 time,3:3 times,5:5 times|Auth failure pause threshold|Supervisor"
   "DEGRADED_WAIT|int|90|30:30 s,60:60 s,90:90 s,180:180 s|Soft reconnect after tunnel is unusable for|Supervisor"
+  "EGRESS_CHECK|choice|auto|auto:Automatic,extra:Extra probe URL only,off:Do not check|Egress check|Guard"
   "SESSION_RESTART|text|off|off:Off,110m:110 minutes (recommended for 2-hour session limits),100m:100 minutes,90m:90 minutes|Planned restart (reconnect after this session length)|Supervisor"
   "AUTOSTART|choice|off|off:Off,on:On|Connect automatically at boot|Supervisor"
   "WATCH|choice|on|on:On,off:Off|Diagnostic log|Logging"
@@ -781,7 +830,12 @@ auth failure -> counted, pause once the threshold is reached so the account is n
     AUTH_FAIL_PAUSE) echo "Pause auto reconnect after this many consecutive auth failures (wrong password/account rejected), so the account is not locked.
 An auth failure on the very first start stops immediately. To resume: check the account, then ocm heal on or start again.";;
     DEGRADED_WAIT) echo "If the openconnect process is still alive but access through the proxy keeps failing for this many seconds, disconnect and reconnect (soft reconnect).
-Too short and UDP channel switches or brief jitter trigger it falsely; too long and a stuck connection takes longer to recover.";;
+Too short is falsely triggered by UDP channel switches and brief jitter; too long means a stuck connection takes longer to recover.
+This is the wait before the first attempt. If it still does not work, the waits grow: 5, 15, 30, 60 minutes, then hourly; the tunnel stays up meanwhile, so recovery is noticed right away.";;
+    EGRESS_CHECK) echo "Being logged in does not mean traffic gets through. This decides how the egress is verified; if it fails, a soft reconnect follows after the time set in [DEGRADED_WAIT].
+Automatic: if the VPN takes all traffic, a public test address is probed; if it only takes some networks, the [Extra probe URL] is used when set, otherwise nothing is checked.
+Extra probe URL only: only the [Extra probe URL] is probed, 2xx / 3xx counts as working; if it is empty nothing is checked.
+Do not check: only looks at whether the process, the interface and the proxy are there.";;
     SESSION_RESTART) echo "Once the session reaches this length, reconnect on purpose: openconnect logs out normally and logs in again about 1-2 seconds later; the proxy pauses for a few seconds.
 Use it when the server has a fixed session length (e.g. it kicks you after 2 hours), to reconnect at a time you choose before being kicked.
 Format: 110m / 110min / 1h50m / 2h / a bare number = minutes (case-insensitive); minimum $((SESSION_RESTART_MIN / 60)) minutes; off = disabled.
@@ -870,6 +924,7 @@ cfg_label() {
     SOCKS_AUTH) if [ -n "${CFG[SOCKS_USER]:-}" ]; then echo "${CFG[SOCKS_USER]}:****"; else echo "none"; fi; return;;
     ACCOUNT) echo "${v}) $(account_field "$v" 1 2>/dev/null || echo '?')"; return;;
     OC_EXTRA|EXTRA_PROBE_URL) printf '%s\n' "${v:-(empty)}" | _redact_args; return;;
+    EGRESS_CHECK) if [ "$v" = extra ] && [ -z "${CFG[EXTRA_PROBE_URL]:-}" ]; then echo "Extra probe URL only ([Extra probe URL] is empty, so nothing is checked)"; return; fi;;
     FALLBACK_PROXY) if [ -z "$v" ] || [ "$v" = auto ]; then echo "Auto (first reachable one in list order)"; else echo "Fixed: $v"; fi; return;;
     SESSION_RESTART) local _s; _s=$(_dur_to_s "$v" 2>/dev/null) || _s=""
       if [ -z "$_s" ]; then echo "${v} (invalid format, treated as off)"; elif [ "$_s" = 0 ]; then echo "Off"; else echo "Reconnect when the session reaches $(fmt_dur "$_s") (${v})"; fi; return;;
@@ -1454,6 +1509,7 @@ _teardown_session() {
     netns)
       log_info "Stopping netns mode..."
       if [ -f "$STATE_FILE" ]; then
+        # shellcheck disable=SC1090  # state file that exists only at run time, written by this script
         . "$STATE_FILE" 2>/dev/null || true
         # Teardown is left to the backend module: socat kills processes, iptables deletes rules; the main flow does not know rule shapes.
         # A FORWARDER=iptables left by older versions (storing only RULE_DNAT_*/RULE_FORWARD) also goes through here.
@@ -1674,9 +1730,14 @@ sup_launch_oc() {
   echo "$OC_PID" > "$PID_FILE"
 }
 
+# Is the tunnel ready? netns: interface UP and the default route through it; a VPN that only pushes some networks has no default route,
+# so any other route through the tunnel counts too, but only if seen twice in a row (vpnc-script adds routes one by one; do not decide halfway)
+TUN_PART=0
 sup_tunnel_up() {
   case "${CFG[MODE]}" in
-    netns)   "$IP_CMD" -n "$NETNS_NAME" route show default 2>/dev/null | _gq 'dev tun' && "$IP_CMD" -n "$NETNS_NAME" link show 2>/dev/null | _gq 'tun.*UP' ;;
+    netns)   "$IP_CMD" -n "$NETNS_NAME" link show 2>/dev/null | _gq 'tun.*UP' || { TUN_PART=0; return 1; }
+             _tun_default netns && return 0
+             if _tun_any; then TUN_PART=$((TUN_PART+1)); else TUN_PART=0; fi; [ "$TUN_PART" -ge 2 ] ;;
     default) "$IP_CMD" link show dev "$OC_TUN_DEFAULT" 2>/dev/null | _gq 'UP' ;;
     ocproxy) ss -Hlnt "sport = :${CFG[SOCKS_PORT]}" 2>/dev/null | _gq . ;;
   esac
@@ -1933,11 +1994,11 @@ sup_sleep() { local end=$(( $(now_s) + $1 )); while [ "$(now_s)" -lt "$end" ] &&
 # Wait for the network before starting: with no default route yet, or a gateway name that does not resolve (common right after boot), retry later instead of exiting as a configuration error.
 # Nothing on the network has been touched yet, and this does not count towards reconnects per hour. Returns 1 if asked to stop while waiting
 sup_wait_net() {
-  local -a w=(5 10 20 30 60); local i=0 d db=ahosts f="$RUN_DIR/gw-lookup"
+  local -a waits=(5 10 20 30 60); local i=0 d db=ahosts f="$RUN_DIR/gw-lookup"
   [ "${CFG[MODE]}" = netns ] && db=ahostsv4
   set_phase connecting
   while [ "$SUP_STOP" = 0 ]; do
-    d=${w[$i]}; [ $i -ge $(( ${#w[@]} - 1 )) ] || i=$((i+1))
+    d=${waits[$i]}; [ $i -ge $(( ${#waits[@]} - 1 )) ] || i=$((i+1))
     if ! "$IP_CMD" -4 route show default 2>/dev/null | _gq .; then
       ev "SUP wait-net reason=no-default-route retry=${d}s"; sup_log "No default route yet, retrying in ${d} s."
     else
@@ -2033,18 +2094,18 @@ _supervise() {
   sup_write_state
   sup_build_oc
 
-  local fails=0 authfails=0 rc kind age delay idx up t0 interval lived
+  local fails=0 authfails=0 rc kind age delay idx up t0 interval lived paced=0
   local -a attempts=() B=()
   while [ "$SUP_STOP" = 0 ]; do
     live_reload
     read -r -a B <<<"${LIVE[BACKOFF]}"; [ ${#B[@]} -gt 0 ] || B=(30)
     if [ "$EVER_UP" = 1 ]; then set_phase reconnecting; else set_phase connecting; fi
-    [ "${kind:-}" = planned ] || attempts+=("$(now_s)")
+    [ "${kind:-}" = planned ] || [ "$paced" = 1 ] || attempts+=("$(now_s)")
     [ "$SESSION_N" -gt 0 ] && { sup_reset_net; gw_refresh; }
     [ "${CFG[MODE]}" = default ] && hostnet_save
     sup_launch_oc
     sup_log "Starting openconnect (attempt #$SESSION_N, pid $OC_PID)"
-    up=0; t0=$(now_s); PLANNED_SENT=0; rm -f "$PLANNED_REQ"
+    up=0; TUN_PART=0; t0=$(now_s); PLANNED_SENT=0; rm -f "$PLANNED_REQ"
     while kill -0 "$OC_PID" 2>/dev/null && [ "$SUP_STOP" = 0 ]; do
       if [ $up = 0 ]; then
         if sup_tunnel_up; then up=1; sup_on_up || break
@@ -2065,7 +2126,10 @@ _supervise() {
     hostnet_recover          # Default mode: restore the network as soon as openconnect exits, without waiting for the next reconnect
     [ "$FB_MODE" = 1 ] && { FB_NEXT=0; fb_tick; }   # fall back immediately, without waiting for exit classification and backoff
     sleep 1   # let the log pipe finish writing openconnect's last lines before classifying the exit reason
+    # Paced soft reconnects from the watch service (request file starts with "pace") already get further and further apart, so they do not count towards the hourly limit
+    paced=0; [ "$(head -c 5 "$RESTART_REQ" 2>/dev/null)" = "pace " ] && paced=1
     age=$(( $(now_s) - OC_START )); kind=$(sup_classify "$rc" "$up")
+    [ "$kind" = watch-request ] || paced=0
     ev "SUP exit session=$SESSION_N rc=$rc kind=$kind session_age=$age session_age_h=$(fmt_dur $age) was_up=$up"
     sup_log "openconnect exited (rc=$rc, reason: $kind, session lasted $(fmt_dur $age))"
     tail -n 4 "$SESSION_LOG" 2>/dev/null | while IFS= read -r l; do ev "OCLAST $l"; done
@@ -2091,7 +2155,7 @@ _supervise() {
     local -a recent=(); local t
     for t in "${attempts[@]}"; do [ $(( $(now_s) - t )) -lt 3600 ] && recent+=("$t"); done
     attempts=("${recent[@]}")
-    if [ "$kind" != planned ] && [ "${#attempts[@]}" -ge "${LIVE[MAX_PER_HOUR]}" ]; then
+    if [ "$kind" != planned ] && [ "$paced" = 0 ] && [ "${#attempts[@]}" -ge "${LIVE[MAX_PER_HOUR]}" ]; then
       local w=$(( attempts[0] + 3600 - $(now_s) )); [ $w -lt $delay ] || delay=$w
       ev "SUP rate-limited attempts_last_hour=${#attempts[@]} wait=${delay}s"; sup_log "Reconnected ${#attempts[@]} times within 1 hour, waiting ${delay}s"
     fi
@@ -2226,10 +2290,18 @@ cmd_start() { # $1=1 interactive confirmation  $2=1 restart: the running session
   start_follow || rc=$?
   sep
   case $rc in
-    0) [ "$job" != none ] && atrm "$job" 2>/dev/null && log "Connection is stable, fallback job cancelled"
+    0) local eg=0; start_probe || eg=$?
+       if [ $eg = 1 ]; then
+         if [ "$EG_KIND" = extra ]; then log_warn "Logged in to the VPN, but the extra probe URL cannot be reached."; else log_warn "Logged in to the VPN, but the internet cannot be reached."; fi
+         echo "   Retries continue in the background, with intervals growing to 1 hour."
+         echo "   Find out why: ocm doctor    Give up: ocm stop"
+         [ "$job" = none ] || log_warn "The failsafe job stays in place: it will stop the VPN automatically."
+         ev "MARK ocm start result=no-egress probe=$EG_KIND:$EG_CODE"; return 4
+       fi
+       [ "$job" != none ] && atrm "$job" 2>/dev/null && log "Connection is stable, fallback job cancelled"
        start_result; return 0 ;;
     2) log_warn "Not connected within ${START_TIMEOUT} seconds; still retrying with backoff in the background. Check: ocm status / ocm log tail; give up: ocm stop"
-       [ "$job" != none ] && atrm "$job" 2>/dev/null; return 1 ;;
+       [ "$job" = none ] || log_warn "The failsafe job stays in place: it will stop the VPN automatically."; return 1 ;;
     *) log_err "Start failed ($(get_phase)). Full output: $LAUNCH_LOG"
        [ "$job" != none ] && atrm "$job" 2>/dev/null; return 1 ;;
   esac
@@ -2250,18 +2322,35 @@ start_follow() {
   done
 }
 
+# Verify the egress after connecting: right away, 5 seconds later and another 8 seconds later, at most 25 seconds in total. Returns 0=works 1=does not 2=not checked; the method goes into EG_KIND
+start_probe() {
+  local d=0 at="" su="" sp="" t0 last gap
+  if _tun_default "${CFG[MODE]}"; then d=1; fi
+  EG_KIND=$(egress_kind "${CFG[MODE]}" $d); EG_CODE=""
+  [ "$EG_KIND" != none ] || return 2
+  [ "${CFG[MODE]}" = default ] || at="127.0.0.1:${CFG[SOCKS_PORT]}"
+  if [ "${CFG[MODE]}" = netns ]; then su=${CFG[SOCKS_USER]}; sp=${CFG[SOCKS_PASS]}; fi
+  t0=$(now_s); last=$t0
+  for gap in 0 5 8; do
+    while [ "$(now_s)" -lt $((last + gap)) ]; do sleep 1; done
+    last=$(now_s)
+    if egress_probe "$EG_KIND" "$at" "$su" "$sp" 5 $((t0 + 25)); then return 0; fi
+  done
+  return 1
+}
+
 start_result() {
-  local code eg su="" sp=""
+  local eg="" su="" sp="" more=""
   case "${CFG[MODE]}" in
     netns|ocproxy)
       if [ "${CFG[MODE]}" = netns ]; then su=${CFG[SOCKS_USER]}; sp=${CFG[SOCKS_PASS]}; fi
-      code=$(_curl_socks "127.0.0.1:${CFG[SOCKS_PORT]}" "$su" "$sp" -s -o /dev/null -w '%{http_code}' --max-time 10 http://www.gstatic.com/generate_204 2>/dev/null || true)
-      eg=$(_pub_ip -4 "127.0.0.1:${CFG[SOCKS_PORT]}" "$su" "$sp" 2>/dev/null || echo "lookup failed")
-      log "VPN connected: SOCKS5 ${CFG[LISTEN]}:${CFG[SOCKS_PORT]}  probe ${code:-none}  VPN egress ${eg}"
+      if [ "$EG_KIND" = public ]; then eg=$(_pub_ip -4 "127.0.0.1:${CFG[SOCKS_PORT]}" "$su" "$sp" 2>/dev/null || echo "lookup-failed"); more="  VPN egress ${eg}"; fi
+      log "VPN connected: SOCKS5 ${CFG[LISTEN]}:${CFG[SOCKS_PORT]}${EG_CODE:+  probe ${EG_CODE}}${more}"
       [ "${CFG[LISTEN]}" = 127.0.0.1 ] && log_info "To use from your own computer: ssh -N -L ${CFG[SOCKS_PORT]}:127.0.0.1:${CFG[SOCKS_PORT]} <your-VPS>, then set the browser proxy to SOCKS5 127.0.0.1:${CFG[SOCKS_PORT]}"
       ;;
-    default) log "VPN connected (global mode), host egress: $(_pub_ip -4 2>/dev/null || echo lookup-failed)" ;;
+    default) if [ "$EG_KIND" = public ]; then eg=$(_pub_ip -4 2>/dev/null || echo "lookup-failed"); log "VPN connected (global mode), host egress: ${eg}"; else log "VPN connected (global mode)"; fi ;;
   esac
+  if [ "$EG_KIND" = none ] && [ "${CFG[EGRESS_CHECK]}" = auto ]; then log_info "This VPN only takes some networks; the internet egress is not checked."; fi
   ev "MARK ocm start result=ok egress=${eg:-?}"
 }
 
@@ -2297,7 +2386,7 @@ stop_vpn() { cmd_stop; }   # compatibility with the old call name (uninstall flo
 # ============================================================================
 INTERVAL=30; FAST_INTERVAL=5; FAST_WINDOW=180; IDLE_INTERVAL=120; WATCH_STEP=5
 STARTUP_GRACE=90; BAD_CONFIRM=2
-PROBE_URL=http://www.gstatic.com/generate_204; EXTRA_PROBE_URL=""
+EXTRA_PROBE_URL=""
 TUN_PING_TARGET=1.1.1.1; EGRESS_EVERY=10; HOST_EGRESS_TTL=1800; HEARTBEAT_EVERY=21600
 ROTATE_BYTES=2097152; KEEP_SAMPLES=150; KEEP_EVENTS=60; KEEP_OCLOG=60; KEEP_INCIDENTS=400
 MAX_TOTAL_MB=300; MIN_FREE_MB=400
@@ -2364,7 +2453,11 @@ cmd_status() {
   fi
   if [ -r "$WATCH_LIB/current" ]; then
     read -r st wsince rest < "$WATCH_LIB/current"
+    local el; if el=$(egress_line); then printf 'Diagnosis : %s\n' "$el"
+    else
     printf 'Diag verdict: %s (for %s)\n' "$st" "$(fmt_dur $(( $(now_s) - wsince )))"
+      case "$st $rest" in "UP "*" chk=none"*) [ "${CFG[EGRESS_CHECK]}" != auto ] || echo "            This VPN only takes some networks; the internet egress is not checked." ;; esac
+    fi
     local eg; eg=$(grep -o ' eg=[0-9.]*' "$SAMPLES" 2>/dev/null | tail -n1 | cut -d= -f2 || true)
     [ -n "$eg" ] && printf 'Last egress : %s\n' "$eg"
     [ "$verbose" = -v ] && printf 'Last sample : %s\n' "$rest"
@@ -2440,19 +2533,21 @@ ping_stat() { # raw ping -q output
 
 # ---------------- Read ocm state ----------------
 read_state() {
-  ST_HAVE=0; ST_MODE=""; ST_PROTO=""; ST_PORT=""; ST_FWD=""; ST_USER=""; ST_PASS=""; ST_LISTEN=""
+  ST_HAVE=0; ST_MODE=""; ST_PROTO=""; ST_PORT=""; ST_FWD=""; ST_USER=""; ST_PASS=""
   [ -r "$STATE_FILE" ] || return 0
   ST_HAVE=1
   local k v
   while IFS='=' read -r k v; do
     case "$k" in
       MODE) ST_MODE=$v ;; VPN_PROTOCOL) ST_PROTO=$v ;; SOCKS_PORT) ST_PORT=$v ;;
-      FORWARDER) ST_FWD=$v ;; LISTEN_ADDR) ST_LISTEN=$v ;;
+      FORWARDER) ST_FWD=$v ;;
     esac
-  done < <(grep -aE '^(MODE|VPN_PROTOCOL|SOCKS_PORT|FORWARDER|LISTEN_ADDR)=' "$STATE_FILE" 2>/dev/null)
+  done < <(grep -aE '^(MODE|VPN_PROTOCOL|SOCKS_PORT|FORWARDER)=' "$STATE_FILE" 2>/dev/null)
   if grep -aq '^SOCKS_USER=' "$STATE_FILE" 2>/dev/null; then
     # Values are %q-escaped and ocm itself sources this file; source it in a subshell and take only these two
+    # shellcheck disable=SC1090  # as above: state file that exists only at run time
     ST_USER=$( . "$STATE_FILE" >/dev/null 2>&1; printf '%s' "${SOCKS_USER:-}" )
+    # shellcheck disable=SC1090  # as above
     ST_PASS=$( . "$STATE_FILE" >/dev/null 2>&1; printf '%s' "${SOCKS_PASS:-}" )
   fi
   [[ "$ST_PORT" =~ ^[0-9]+$ ]] || ST_PORT=""
@@ -2463,7 +2558,7 @@ declare -A PREV=()
 TICK=0
 OC_START=0; OC_START_PID=""; S_SESS="-"
 HOST_EG="-"; HOST_EG_AT=0
-LAST_SOCKS_EG="-"; FALLBACK=0
+FALLBACK=0
 BAD_STREAK=0
 GW_HOST=""
 
@@ -2492,7 +2587,7 @@ sample() {
   if [ "$ST_MODE" = netns ] || { [ -z "$ST_MODE" ] && [ $S_NS = 1 ]; }; then IPN=(ip -n "$NETNS_NAME"); fi
   # ocproxy creates no kernel tun; tuns of other programs on the host (overlay networks etc.) must not count as the VPN's
   case "$ST_MODE" in ocproxy|"") [ $S_NS = 1 ] || want_tun=0 ;; esac
-  S_TUN="-"; S_TUNST="-"; S_TUNIP="-"; S_RX="-"; S_TX="-"; S_DEFTUN=0
+  S_TUN="-"; S_TUNST="-"; S_TUNIP="-"; S_RX="-"; S_TX="-"; S_DEFTUN=0; S_ANYTUN=0
   if [ $want_tun = 1 ] && { [ "${IPN[1]:-}" != "-n" ] || [ $S_NS = 1 ]; }; then
     local links; links=$(timeout 3 "${IPN[@]}" -o link show 2>/dev/null)
     if [ "$ST_MODE" = default ]; then S_TUN=$(grep -o "$OC_TUN_DEFAULT" <<<"$links" | head -n1)
@@ -2510,7 +2605,8 @@ sample() {
     else
       PREV[rx]=""; PREV[tx]=""
     fi
-    timeout 3 "${IPN[@]}" route show default 2>/dev/null | grep -q 'dev tun' && S_DEFTUN=1
+    _tun_default "${ST_MODE:-netns}" && S_DEFTUN=1
+    [ $S_NS = 1 ] && _tun_any && S_ANYTUN=1
   fi
 
   # --- SOCKS availability (one real HTTP request through the proxy) ---
@@ -2519,12 +2615,15 @@ sample() {
   if [ -n "$ST_PORT" ]; then
     S_LISTEN=$(ss -Hlnt "sport = :$ST_PORT" 2>/dev/null | wc -l)
     proxy="127.0.0.1:${ST_PORT}"
-    local out
-    out=$(_curl_socks "$proxy" "$ST_USER" "$ST_PASS" -s -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 5 --max-time 10 "$PROBE_URL" 2>/dev/null)
-    S_SOCKS=${out%% *}; S_SOCKS=${S_SOCKS:-000}
-    S_SOCKSMS=$(awk -v t="${out##* }" 'BEGIN{printf "%d", t*1000}')
-    if [ -n "$EXTRA_PROBE_URL" ]; then
-      S_XPROBE=$(_curl_socks "$proxy" "$ST_USER" "$ST_PASS" -s -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 12 "$EXTRA_PROBE_URL" 2>/dev/null); S_XPROBE=${S_XPROBE:-000}
+  fi
+  # Egress check. With none, nothing is judged and no request is sent; with the public check, the extra probe URL is still only recorded
+  S_CHK=$(egress_kind "$ST_MODE" "$S_DEFTUN"); S_EGOK="-"
+  if [ "$S_OCPID" != "-" ] && [ "$S_CHK" != none ] && { [ -n "$proxy" ] || [ "$ST_MODE" = default ]; }; then
+    if egress_probe "$S_CHK" "$proxy" "$ST_USER" "$ST_PASS" 8; then S_EGOK=1; else S_EGOK=0; fi
+    if [ "$S_CHK" = extra ]; then S_XPROBE=$EG_CODE
+    else
+      S_SOCKS=$EG_CODE; S_SOCKSMS=$EG_MS
+      if [ -n "$proxy" ] && [ -n "$EXTRA_PROBE_URL" ]; then S_XPROBE=$(_curl_socks "$proxy" "$ST_USER" "$ST_PASS" -s -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 12 "$EXTRA_PROBE_URL" 2>/dev/null); S_XPROBE=${S_XPROBE:-000}; fi
     fi
   fi
 
@@ -2567,7 +2666,7 @@ sample() {
 
   # --- Egress IP (low frequency): egress via SOCKS vs host egress; identical = the proxy is not going through the VPN ---
   S_EG="-"; S_NSDNS="-"
-  if [ -n "$proxy" ] && { [ $((TICK % EGRESS_EVERY)) -eq 1 ] || [ "${FORCE_EGRESS:-0}" = 1 ]; }; then
+  if [ -n "$proxy" ] && [ "$S_CHK" = public ] && { [ $((TICK % EGRESS_EVERY)) -eq 1 ] || [ "${FORCE_EGRESS:-0}" = 1 ]; }; then
     if [ "$HOST_EG" = "-" ] || [ $((S_E - HOST_EG_AT)) -ge "$HOST_EGRESS_TTL" ]; then
       local h; h=$(curl -4 -s --max-time 6 https://api.ipify.org 2>/dev/null || true)
       [ -z "$h" ] && h=$(curl -4 -s --max-time 6 https://ifconfig.me/ip 2>/dev/null || true)
@@ -2576,14 +2675,14 @@ sample() {
     S_EG=$(_curl_socks "$proxy" "$ST_USER" "$ST_PASS" -4 -s --connect-timeout 5 --max-time 10 https://api.ipify.org 2>/dev/null || true)
     [[ "$S_EG" =~ ^[0-9.]+$ ]] || S_EG="FAIL"
     if [ "$S_EG" != FAIL ]; then
-      LAST_SOCKS_EG=$S_EG
-      if [ "$HOST_EG" != "-" ] && [ "$S_EG" = "$HOST_EG" ]; then FALLBACK=1; else FALLBACK=0; fi
+      # Only meaningful when the default route goes through the tunnel: with a VPN that takes only some networks, the internet egress is this host by design
+      if [ $S_DEFTUN = 1 ] && [ "$HOST_EG" != "-" ] && [ "$S_EG" = "$HOST_EG" ]; then FALLBACK=1; else FALLBACK=0; fi
     fi
     if [ $S_NS = 1 ]; then
       if timeout 5 ip netns exec "$NETNS_NAME" getent ahostsv4 www.gstatic.com >/dev/null 2>&1; then S_NSDNS=ok; else S_NSDNS=FAIL; fi
     fi
   fi
-  [ -z "$proxy" ] && FALLBACK=0
+  if [ -z "$proxy" ] || [ "$S_CHK" != public ] || [ $S_DEFTUN = 0 ]; then FALLBACK=0; fi
   S_FB="-"
   if [ -r "$FB_STATE_FILE" ]; then local _fa _fn; read -r _ _fa _fn < "$FB_STATE_FILE"; S_FB="${_fn// /_}@${_fa}"; fi
 
@@ -2607,14 +2706,18 @@ sample() {
       [ $S_NS = 1 ] || pr="${pr}netns-missing,"
       [ "$S_TUN" = "-" ] && pr="${pr}tun-missing,"
       [ "$S_TUN" != "-" ] && [ "$S_TUNST" != UP ] && pr="${pr}tun-down,"
-      [ $S_DEFTUN = 1 ] || pr="${pr}no-default-via-tun,"
+      [ $S_ANYTUN = 1 ] || pr="${pr}no-route-via-tun,"
+      local gp; gp=$(cat "$GOST_PID_FILE" 2>/dev/null || true); { [ -z "$gp" ] || kill -0 "$gp" 2>/dev/null; } || pr="${pr}gost-gone,"
       [ "$S_NAT" -ge 1 ] 2>/dev/null || pr="${pr}masquerade-missing,"
       [ "$S_FWD" = 1 ] || pr="${pr}ip_forward-off,"
+    elif [ "$ST_MODE" = default ] && [ "$S_TUNST" != UP ]; then pr="tun-missing,"
     fi
     if [ -n "$ST_PORT" ]; then
-      [ "$S_LISTEN" -ge 1 ] 2>/dev/null || pr="${pr}socks-not-listening,"
-      [[ "$S_SOCKS" =~ ^[23] ]] || pr="${pr}socks-probe-fail(${S_SOCKS}),"
+      # iptables forwarding has no listening process, so do not judge by that
+      [ "$ST_FWD" = iptables ] || [ "$S_LISTEN" -ge 1 ] 2>/dev/null || pr="${pr}socks-not-listening,"
     fi
+    # Process, interface and proxy are all fine and only the egress fails = logged in but no traffic gets through
+    [ "$S_EGOK" != 0 ] || pr="${pr}no-egress(${S_CHK}:${EG_CODE}),"
     if [ -n "$pr" ]; then
       REASON=${pr%,}
       if [[ "$S_OCAGE" =~ ^[0-9]+$ ]] && [ "$S_OCAGE" -lt "$STARTUP_GRACE" ]; then CAND=STARTING; else CAND=DEGRADED; fi
@@ -2625,11 +2728,11 @@ sample() {
     fi
   fi
 
-  LINE=$(printf '%s st=%s mode=%s proto=%s oc=%s age=%s sess=%s ocn=%s gost=%s socat=%s tun=%s/%s ip=%s deftun=%s rx=%s tx=%s listen=%s socks=%s/%sms xprobe=%s tping=%s gw=%s gwtcp=%s gwping=%s hping=%s nat=%s fwd=%s veth=%s retr=%s tmo=%s eg=%s nsdns=%s fb=%s mem=%sMB%s' \
+  LINE=$(printf '%s st=%s mode=%s proto=%s oc=%s age=%s sess=%s ocn=%s gost=%s socat=%s tun=%s/%s ip=%s deftun=%s rx=%s tx=%s listen=%s socks=%s/%sms xprobe=%s tping=%s gw=%s gwtcp=%s gwping=%s hping=%s nat=%s fwd=%s veth=%s retr=%s tmo=%s eg=%s nsdns=%s fb=%s anytun=%s chk=%s mem=%sMB%s' \
     "$S_TS" "$CAND" "${ST_MODE:--}" "${ST_PROTO:--}" "$S_OCPID" "$S_OCAGE" "$S_SESS" "$S_OCN" "$S_GOST" "$S_SOCAT" \
     "$S_TUN" "$S_TUNST" "$S_TUNIP" "$S_DEFTUN" "$S_RX" "$S_TX" "$S_LISTEN" "$S_SOCKS" "$S_SOCKSMS" "$S_XPROBE" \
     "$S_TPING" "$S_GWIP" "$S_GWTCP" "$S_GWPING" "$S_HPING" "$S_NAT" "$S_FWD" "$S_VETH" "$S_RETR" "$S_TMO" \
-    "$S_EG" "$S_NSDNS" "$S_FB" "$S_MEM" "$([ -n "$REASON" ] && printf ' why=%s' "$REASON")")
+    "$S_EG" "$S_NSDNS" "$S_FB" "$S_ANYTUN" "$S_CHK" "$S_MEM" "$([ -n "$REASON" ] && printf ' why=%s' "$REASON")")
 }
 
 # ---------------- Incident snapshot ----------------
@@ -2681,6 +2784,63 @@ snapshot() { # tag
   printf '%s' "$f"
 }
 
+# ---------------- Outage and soft-reconnect pacing ----------------
+# Waits grow within one outage: the first soft reconnect comes DEGRADED_WAIT after it began, then 5, 15, 30, 60 minutes after the previous one, and 60 minutes from then on.
+# Two good samples in a row count as recovered; if it breaks again within 10 minutes, the level continues. The state is on disk, so it survives a restart of the watch service.
+# One line: outage start (0 = none) soft reconnects so far, last one, good samples in a row, recovery time, reason. Written only by the watch service
+OUT_FILE="$WATCH_LIB/outage"
+OUT_START=0; OUT_LEVEL=0; OUT_KICK=0; OUT_OK=0; OUT_REC=0; OUT_WHY="-"; OUT_SAVED=""
+outage_load() { # unreadable or malformed = no outage, returns 1
+  local l=""; IFS= read -r l < "$OUT_FILE" 2>/dev/null || true
+  OUT_START=0; OUT_LEVEL=0; OUT_KICK=0; OUT_OK=0; OUT_REC=0; OUT_WHY="-"
+  [[ "$l" =~ ^[0-9]{1,12}\ [0-9]{1,6}\ [0-9]{1,12}\ [0-9]{1,6}\ [0-9]{1,12}\ [^[:space:]]+$ ]] || return 1
+  read -r OUT_START OUT_LEVEL OUT_KICK OUT_OK OUT_REC OUT_WHY <<<"$l"; OUT_SAVED=$l
+}
+outage_save() {
+  local l="$OUT_START $OUT_LEVEL $OUT_KICK $OUT_OK $OUT_REC ${OUT_WHY//[[:space:]]/_}"
+  [ "$l" != "$OUT_SAVED" ] || return 0
+  ( umask 077; printf '%s\n' "$l" > "$OUT_FILE.tmp" ) 2>/dev/null && mv -f "$OUT_FILE.tmp" "$OUT_FILE" && OUT_SAVED=$l
+  return 0
+}
+outage_clear() { OUT_START=0; OUT_LEVEL=0; OUT_KICK=0; OUT_OK=0; OUT_REC=0; OUT_WHY="-"; OUT_SAVED=""; rm -f "$OUT_FILE"; }
+outage_due() { # time of the next soft reconnect
+  local a=$((OUT_START + CFG[DEGRADED_WAIT])) w=3600
+  case "$OUT_LEVEL" in 0) echo $a; return ;; 1) w=300 ;; 2) w=900 ;; 3) w=1800 ;; esac
+  if [ $((OUT_KICK + w)) -gt $a ]; then echo $((OUT_KICK + w)); else echo $a; fi
+}
+# Called once per sample. $1=now $2=current status $3=result of this sample $4=when the trouble began $5=reason. Returns 0 = time for a soft reconnect
+outage_step() {
+  local due=1
+  if [ "$3" = UP ]; then
+    if [ "$OUT_START" -gt 0 ]; then
+      OUT_OK=$((OUT_OK+1)); if [ $OUT_OK -ge 2 ]; then OUT_START=0; OUT_OK=0; OUT_REC=$1; fi
+    fi
+  elif [ "$2" = DEGRADED ]; then
+    if [ "$OUT_START" = 0 ]; then
+      if [ "$OUT_REC" = 0 ] || [ $(($1 - OUT_REC)) -gt 600 ]; then OUT_LEVEL=0; OUT_KICK=0; fi
+      OUT_START=$4; OUT_REC=0
+    fi
+    OUT_OK=0; OUT_WHY=${5:--}
+    [ "$1" -lt "$(outage_due)" ] || due=0
+  elif [ "$3" = STOPPED ]; then
+    case "$(get_phase)" in starting|connecting|reconnecting) : ;; *) outage_clear; return 1 ;; esac
+  else OUT_OK=0; fi
+  outage_save
+  return $due
+}
+outage_kicked() { OUT_LEVEL=$((OUT_LEVEL+1)); OUT_KICK=$1; outage_save; }
+# For the status pages: one line when logged in but no traffic gets through; returns 1 otherwise. $1=inserted before the parenthesis (line break for narrow screens, optional)
+egress_line() {
+  local what="the internet cannot be reached" now d more=""
+  [ -f "$STATE_FILE" ] && outage_load && [ "$OUT_START" -gt 0 ] || return 1
+  case "$OUT_WHY" in "no-egress(extra"*) what="the extra probe URL cannot be reached" ;; no-egress*) : ;; *) return 1 ;; esac
+  now=$(now_s); d=$(( $(outage_due) - now )); [ $d -ge 0 ] || d=0
+  if [ "${CFG[AUTO_RECONNECT]}" = on ]; then
+    if [ "$OUT_LEVEL" -gt 0 ]; then more=", reconnect ${OUT_LEVEL} done, next in about $(fmt_dur $d)"; else more=", reconnecting in about $(fmt_dur $d)"; fi
+  fi
+  echo "Logged in, but ${what} ${1:-}(for $(fmt_dur $((now - OUT_START)))${more})"
+}
+
 # ---------------- Main loop ----------------
 _watch_loop() {
   watch_dirs
@@ -2689,6 +2849,7 @@ _watch_loop() {
 
   local status="" since=0 fast_until=0 last_hb=0 t0 dt nap now bad_start=0 bad_since=0 bad_from=""
   status="INIT"; since=$(now_s); last_hb=$since
+  outage_load || true
   FORCE_EGRESS=1
   while :; do
     t0=$(now_s)
@@ -2772,12 +2933,17 @@ _watch_loop() {
     fi
 
     # --- Soft reconnect: openconnect is still alive, but the proxy keeps failing / egress fell back to the host ---
+    # DEGRADED waits grow (see outage_step); FALLBACK (egress is this host) is still handled after 20 seconds, at least 120 seconds apart
+    local due=0 want="" req="" rp
+    [ $BAD_STREAK -ge "$BAD_CONFIRM" ] || bad_start=$now
+    # The user ran ocm start / restart during the outage: start over
+    rp=$(stat -c %Y "$RUN_PROFILE" 2>/dev/null || echo 0); [ $((OUT_START + OUT_REC)) = 0 ] || [ "$rp" -le $((OUT_START + OUT_REC)) ] || outage_clear
+    outage_step "$now" "$status" "$CAND" "$bad_start" "$REASON" && due=1
     if [ "${CFG[AUTO_RECONNECT]}" = on ] && [ "$S_OCPID" != "-" ] && [ "$(get_phase)" = up ] && svc_active; then
-      local want=""
-      [ "$status" = DEGRADED ] && [ $((now - since)) -ge "${CFG[DEGRADED_WAIT]}" ] && want="degraded-$((now - since))s:${REASON}"
-      [ "$status" = FALLBACK ] && [ $((now - since)) -ge 20 ] && want="fallback:${REASON}"
-      if [ -n "$want" ] && [ $((now - LAST_KICK)) -ge 120 ]; then
-        LAST_KICK=$now; touch "$RESTART_REQ"; kill -TERM "$S_OCPID" 2>/dev/null
+      if [ $due = 1 ]; then outage_kicked "$now"; req=pace; want="degraded-$((now - OUT_START))s:${REASON} n=$OUT_LEVEL next=$(fmt_dur $(( $(outage_due) - now )))"
+      elif [ "$status" = FALLBACK ] && [ $((now - since)) -ge 20 ] && [ $((now - LAST_KICK)) -ge 120 ]; then LAST_KICK=$now; req=fallback; want="fallback:${REASON}"; fi
+      if [ -n "$want" ]; then
+        printf '%s %s\n' "$req" "$want" > "$RESTART_REQ"; kill -TERM "$S_OCPID" 2>/dev/null
         ev "WATCH restart-request reason=$want pid=$S_OCPID"
       fi
     fi
@@ -3206,7 +3372,9 @@ show_status() {
     if [ -r "$WATCH_LIB/current" ]; then
       local st ws eg; read -r st ws _ < "$WATCH_LIB/current"
       eg=$(grep -o ' eg=[0-9.]*' "$SAMPLES" 2>/dev/null | tail -n1 | cut -d= -f2 || true)
+      local el; if el=$(egress_line $'\n      '); then echo -e "    ${C_YELLOW}${el}${C_RESET}"; else
       echo -e "    ${C_BOLD}Diagnosis:${C_RESET} ${st} ($(fmt_dur $(( $(now_s) - ws ))))${eg:+   last egress ${eg}}"
+      fi
     fi
   else
     case "$ph" in
@@ -3329,7 +3497,7 @@ Usage: ocm [command] [options]
   -h, --help               this help
 
 Files: settings ${SETTINGS_FILE}   accounts ${ACCOUNTS_FILE}   fallback proxies ${PROXIES_FILE}   logs ${LOG_DIR}
-Exit codes: 0 success  1 failure  2 usage error  3 already running / state conflict
+Exit codes: 0 success  1 failure  2 usage error  3 already running / state conflict  4 logged in but no internet access (retries continue in the background)
 Examples:
   ocm start -m netns -p nc -P 8585 --tls-only --save
   ocm log report 7

@@ -30,12 +30,16 @@ cisco-client-compat = true
 max-ban-score = 0
 C
 for r in $ROUTES; do echo "route = $r" >> conf; done
-# HTTP：/generate_204 → 204；其它 → 返回来访者的地址（经 VPN 来的是 10.77.0.x）
+# HTTP：/generate_204 → 204；/broken → 503；其它 → 返回来访者的地址（经 VPN 来的是 10.77.0.x）
 cat > /run/gw/http.sh <<'H'
 #!/bin/bash
 read -r _ path _
-while IFS= read -r l; do l=${l%$'\r'}; [ -n "$l" ] || break; done
+h=""; while IFS= read -r l; do l=${l%$'\r'}; [ -n "$l" ] || break; [[ "${l,,}" == host:* ]] && h=${l#*: }; done
+echo "$h$path" >> /run/gw/http.log
+# /run/gw/hijack 里列出的域名：冒充劫持页面，一律返回 200
+if grep -qxF "$h" /run/gw/hijack 2>/dev/null; then printf 'HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\nlogin'; exit; fi
 case "$path" in
+  /broken) printf 'HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n' ;;
   */generate_204) printf 'HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n' ;;
   *) printf 'HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s' ${#SOCAT_PEERADDR} "$SOCAT_PEERADDR" ;;
 esac

@@ -402,6 +402,54 @@ _netns_vpn_probe() {
   return 1
 }
 
+# --- 出口检查（ocm start 与观察服务共用）---
+PROBE_URL=http://www.gstatic.com/generate_204; PROBE_URL2=http://cp.cloudflare.com/generate_204
+# 默认路由是否经隧道。$1=运行模式
+_tun_default() {
+  case "$1" in
+    netns)   "$IP_CMD" -n "$NETNS_NAME" -4 route show default 2>/dev/null | _gq 'dev tun' ;;
+    default) "$IP_CMD" -4 route show default 2>/dev/null | _gq "dev $OC_TUN_DEFAULT" ;;
+    *) return 1 ;;
+  esac
+}
+# netns 里有没有经隧道的路由。网卡自己网段的直连路由不算：vpnc-script 也会加它，而且不带 proto kernel 标记，
+# 所以按"包含隧道自身地址的最具体那一条"来认。下发的大网段（如 10.0.0.0/8）包含自身地址时仍然算数
+_tun_any() {
+  local own; own=$("$IP_CMD" -n "$NETNS_NAME" -4 -o addr show 2>/dev/null | awk '$2 ~ /^tun/ {split($4, a, "/"); print a[1]; exit}')
+  "$IP_CMD" -n "$NETNS_NAME" -4 route show 2>/dev/null | awk -v own="$own" '
+    function num(s,  a) { split(s, a, "."); return ((a[1]*256+a[2])*256+a[3])*256+a[4] }
+    / dev tun/ && !/ proto kernel/ {
+      if ($1 == "default") { n++; next }
+      sz = 2 ^ (32 - (split($1, p, "/") > 1 ? p[2] : 32))
+      if (own != "" && int(num(own)/sz) == int(num(p[1])/sz)) m++; else n++
+    }
+    END { exit !(n > 0 || m > 1) }'
+}
+# 这次该怎么查出口：public（公网测试地址）/ extra（额外探测 URL）/ none（不检查）。$1=运行模式 $2=默认路由是否经隧道（1/0）
+egress_kind() {
+  local x=none; [ -z "${CFG[EXTRA_PROBE_URL]:-}" ] || x=extra
+  case "${CFG[EGRESS_CHECK]:-auto}" in
+    off)   echo none ;;
+    extra) echo "$x" ;;
+    *)     if [ "$1" = ocproxy ] || [ "$2" = 1 ]; then echo public; else echo "$x"; fi ;;
+  esac
+}
+# 访问一次。公网要求 204（劫持页面常返回 200），两个地址任一成功即可；extra 要求 2xx / 3xx。结果码与毫秒数放在 EG_CODE / EG_MS
+# $1=public|extra $2=SOCKS5 地址:端口（空=直接从本机访问）$3 $4=用户名、密码 $5=每个地址最长几秒 $6=截止时刻（可选）
+EG_CODE=""; EG_MS=0; EG_KIND=""
+egress_probe() {
+  local u out m r; local -a us=("$PROBE_URL" "$PROBE_URL2")
+  [ "$1" = extra ] && us=("${CFG[EXTRA_PROBE_URL]}")
+  EG_CODE=000; EG_MS=0
+  for u in "${us[@]}"; do
+    m=$5; if [ -n "${6:-}" ]; then r=$(( $6 - $(now_s) )); [ "$r" -gt 0 ] || return 1; [ "$r" -ge "$m" ] || m=$r; fi
+    out=$(_curl_socks "$2" "$3" "$4" -s -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 5 --max-time "$m" "$u" 2>/dev/null || true)
+    EG_CODE=${out%% *}; EG_CODE=${EG_CODE:-000}; EG_MS=$(awk -v t="${out##* }" 'BEGIN{printf "%d", t*1000}')
+    case "$1:$EG_CODE" in public:204|extra:[23]??) return 0 ;; esac
+  done
+  return 1
+}
+
 # --- IPv6 连通性测试 ---
 test_netns_ipv6() {
   local test_passed=0
@@ -545,12 +593,12 @@ netns_write_resolv() {
 # 宿主 FORWARD 策略是 DROP 时（装了 Docker / ufw 常见）netns 出不去网，所以给 veth 单独放行：出向全放，回向只放已建立的连接。
 # 带注释 ocm-netns，先删后插，所以重复启动不累积；cleanup_netns 里删净。仅 IPv4
 _ns_forward() { # add|del
-  local -a out=(-i "$VETH_HOST" -m comment --comment ocm-netns -j ACCEPT)
-  local -a back=(-o "$VETH_HOST" -m conntrack --ctstate "ESTABLISHED,RELATED" -m comment --comment ocm-netns -j ACCEPT)
-  while "$IPTABLES_CMD" -w -D FORWARD "${out[@]}" 2>/dev/null; do :; done
-  while "$IPTABLES_CMD" -w -D FORWARD "${back[@]}" 2>/dev/null; do :; done
+  local -a r_out=(-i "$VETH_HOST" -m comment --comment ocm-netns -j ACCEPT)
+  local -a r_back=(-o "$VETH_HOST" -m conntrack --ctstate "ESTABLISHED,RELATED" -m comment --comment ocm-netns -j ACCEPT)
+  while "$IPTABLES_CMD" -w -D FORWARD "${r_out[@]}" 2>/dev/null; do :; done
+  while "$IPTABLES_CMD" -w -D FORWARD "${r_back[@]}" 2>/dev/null; do :; done
   [ "$1" = add ] || return 0
-  "$IPTABLES_CMD" -w -I FORWARD 1 "${out[@]}" && "$IPTABLES_CMD" -w -I FORWARD 1 "${back[@]}" && return 0
+  "$IPTABLES_CMD" -w -I FORWARD 1 "${r_out[@]}" && "$IPTABLES_CMD" -w -I FORWARD 1 "${r_back[@]}" && return 0
   ev "SUP netns-forward rule-failed"; return 0
 }
 setup_netns() {
@@ -709,6 +757,7 @@ SET_REGISTRY=(
   "MAX_PER_HOUR|int|12|6:6 次,12:12 次,30:30 次|每小时最多重连|守护"
   "AUTH_FAIL_PAUSE|int|3|1:1 次,3:3 次,5:5 次|认证失败暂停阈值|守护"
   "DEGRADED_WAIT|int|90|30:30 秒,60:60 秒,90:90 秒,180:180 秒|隧道不通多久后软重连|守护"
+  "EGRESS_CHECK|choice|auto|auto:自动判断,extra:只看附加探测地址,off:不检查|出口检查|守护"
   "SESSION_RESTART|text|off|off:关,110m:110 分钟（2 小时会话上限的学校推荐）,100m:100 分钟,90m:90 分钟|定时重连（会话满多久主动重连）|守护"
   "AUTOSTART|choice|off|off:关,on:开|开机自动连接|守护"
   "WATCH|choice|on|on:开,off:关|诊断日志|日志"
@@ -781,7 +830,12 @@ IPv6 且你要经代理走 IPv6 时才需要；全局开启可能让宿主不再
     AUTH_FAIL_PAUSE) echo "连续几次认证失败（密码错误/账号被拒）后暂停自动重连，避免把账号锁掉。
 首次启动就认证失败会立即停止。恢复：确认账号后 ocm heal on 或重新启动。";;
     DEGRADED_WAIT) echo "openconnect 进程还在、但经代理访问持续失败多少秒后，主动断开重连（软重连）。
-太短会被 UDP 通道切换、短暂抖动误触发；太长则卡死的连接要更久才恢复。";;
+太短会被 UDP 通道切换、短暂抖动误触发；太长则卡死的连接要更久才恢复。
+这是第 1 次的等待。还是不通就越等越久：5、15、30、60 分钟，之后每小时一次；期间隧道保持在线，恢复了能立刻发现。";;
+    EGRESS_CHECK) echo "VPN 登录成功不等于能上网。这里决定怎么确认出口正常，不正常时按「隧道不通多久后软重连」处理。
+自动判断：VPN 接管全部流量时访问公网测试地址；只接管部分网段时，填了「额外探测 URL」就用它，没填就不检查。
+只看附加探测地址：只访问「额外探测 URL」，返回 2xx / 3xx 算正常；没填等于不检查。
+不检查：只看进程、网卡和代理在不在。";;
     SESSION_RESTART) echo "会话满这个时长就主动重连一次：openconnect 先正常登出，约 1–2 秒后重新登录，代理中断几秒。
 用途：服务器有固定会话时长（例如 2 小时就踢）时，赶在被踢之前、在自己定的时间点重连。
 格式：110m / 110min / 1h50m / 2h / 纯数字＝分钟（不区分大小写）；最短 $((SESSION_RESTART_MIN / 60)) 分钟；off＝关闭。
@@ -870,6 +924,7 @@ cfg_label() {
     SOCKS_AUTH) if [ -n "${CFG[SOCKS_USER]:-}" ]; then echo "${CFG[SOCKS_USER]}:****"; else echo "无"; fi; return;;
     ACCOUNT) echo "${v}) $(account_field "$v" 1 2>/dev/null || echo '?')"; return;;
     OC_EXTRA|EXTRA_PROBE_URL) printf '%s\n' "${v:-（空）}" | _redact_args; return;;
+    EGRESS_CHECK) if [ "$v" = extra ] && [ -z "${CFG[EXTRA_PROBE_URL]:-}" ]; then echo "只看附加探测地址（还没填「额外探测 URL」，等于不检查）"; return; fi;;
     FALLBACK_PROXY) if [ -z "$v" ] || [ "$v" = auto ]; then echo "自动（按顺序选第一个能连上的）"; else echo "固定：$v"; fi; return;;
     SESSION_RESTART) local _s; _s=$(_dur_to_s "$v" 2>/dev/null) || _s=""
       if [ -z "$_s" ]; then echo "${v}（格式无效，视为关）"; elif [ "$_s" = 0 ]; then echo "关"; else echo "会话满 $(fmt_dur "$_s") 主动重连（${v}）"; fi; return;;
@@ -1454,6 +1509,7 @@ _teardown_session() {
     netns)
       log_info "正在停止 netns 模式..."
       if [ -f "$STATE_FILE" ]; then
+        # shellcheck disable=SC1090  # 运行时才有的状态文件，本脚本自己写的
         . "$STATE_FILE" 2>/dev/null || true
         # 拆除交给后端模块自己处理：socat 杀进程、iptables 删规则，主流程不认规则形状。
         # 旧版本留下的 FORWARDER=iptables（只存 RULE_DNAT_*/RULE_FORWARD）同样走这里。
@@ -1674,9 +1730,14 @@ sup_launch_oc() {
   echo "$OC_PID" > "$PID_FILE"
 }
 
+# 隧道是否就绪。netns：网卡 UP，且默认路由经隧道；只下发部分网段的 VPN 没有默认路由，
+# 有其它经隧道的路由也算，但要连续两次都看到（vpnc-script 是逐条加路由的，别在中途就判定）
+TUN_PART=0
 sup_tunnel_up() {
   case "${CFG[MODE]}" in
-    netns)   "$IP_CMD" -n "$NETNS_NAME" route show default 2>/dev/null | _gq 'dev tun' && "$IP_CMD" -n "$NETNS_NAME" link show 2>/dev/null | _gq 'tun.*UP' ;;
+    netns)   "$IP_CMD" -n "$NETNS_NAME" link show 2>/dev/null | _gq 'tun.*UP' || { TUN_PART=0; return 1; }
+             _tun_default netns && return 0
+             if _tun_any; then TUN_PART=$((TUN_PART+1)); else TUN_PART=0; fi; [ "$TUN_PART" -ge 2 ] ;;
     default) "$IP_CMD" link show dev "$OC_TUN_DEFAULT" 2>/dev/null | _gq 'UP' ;;
     ocproxy) ss -Hlnt "sport = :${CFG[SOCKS_PORT]}" 2>/dev/null | _gq . ;;
   esac
@@ -1933,11 +1994,11 @@ sup_sleep() { local end=$(( $(now_s) + $1 )); while [ "$(now_s)" -lt "$end" ] &&
 # 启动前等网络：还没有默认路由，或网关域名暂时解析不到（刚开机时常见），就隔一会儿再试，不当成配置错误退出。
 # 此时还没动过任何网络设置，也不占每小时重连次数。返回 1 = 等待期间收到停止
 sup_wait_net() {
-  local -a w=(5 10 20 30 60); local i=0 d db=ahosts f="$RUN_DIR/gw-lookup"
+  local -a waits=(5 10 20 30 60); local i=0 d db=ahosts f="$RUN_DIR/gw-lookup"
   [ "${CFG[MODE]}" = netns ] && db=ahostsv4
   set_phase connecting
   while [ "$SUP_STOP" = 0 ]; do
-    d=${w[$i]}; [ $i -ge $(( ${#w[@]} - 1 )) ] || i=$((i+1))
+    d=${waits[$i]}; [ $i -ge $(( ${#waits[@]} - 1 )) ] || i=$((i+1))
     if ! "$IP_CMD" -4 route show default 2>/dev/null | _gq .; then
       ev "SUP wait-net reason=no-default-route retry=${d}s"; sup_log "还没有默认路由，${d} 秒后再试。"
     else
@@ -2033,18 +2094,18 @@ _supervise() {
   sup_write_state
   sup_build_oc
 
-  local fails=0 authfails=0 rc kind age delay idx up t0 interval lived
+  local fails=0 authfails=0 rc kind age delay idx up t0 interval lived paced=0
   local -a attempts=() B=()
   while [ "$SUP_STOP" = 0 ]; do
     live_reload
     read -r -a B <<<"${LIVE[BACKOFF]}"; [ ${#B[@]} -gt 0 ] || B=(30)
     if [ "$EVER_UP" = 1 ]; then set_phase reconnecting; else set_phase connecting; fi
-    [ "${kind:-}" = planned ] || attempts+=("$(now_s)")
+    [ "${kind:-}" = planned ] || [ "$paced" = 1 ] || attempts+=("$(now_s)")
     [ "$SESSION_N" -gt 0 ] && { sup_reset_net; gw_refresh; }
     [ "${CFG[MODE]}" = default ] && hostnet_save
     sup_launch_oc
     sup_log "启动 openconnect（第 $SESSION_N 次，pid $OC_PID）"
-    up=0; t0=$(now_s); PLANNED_SENT=0; rm -f "$PLANNED_REQ"
+    up=0; TUN_PART=0; t0=$(now_s); PLANNED_SENT=0; rm -f "$PLANNED_REQ"
     while kill -0 "$OC_PID" 2>/dev/null && [ "$SUP_STOP" = 0 ]; do
       if [ $up = 0 ]; then
         if sup_tunnel_up; then up=1; sup_on_up || break
@@ -2065,7 +2126,10 @@ _supervise() {
     hostnet_recover          # 整机模式：openconnect 一退出就把网络恢复，不等下次重连
     [ "$FB_MODE" = 1 ] && { FB_NEXT=0; fb_tick; }   # 立刻回落，不等判断原因与退避
     sleep 1   # 让日志管道把 openconnect 最后几行写完，再判断退出原因
+    # 观察服务按节奏发起的软重连（请求文件以 pace 开头）间隔本来就越来越长，不占每小时次数
+    paced=0; [ "$(head -c 5 "$RESTART_REQ" 2>/dev/null)" = "pace " ] && paced=1
     age=$(( $(now_s) - OC_START )); kind=$(sup_classify "$rc" "$up")
+    [ "$kind" = watch-request ] || paced=0
     ev "SUP exit session=$SESSION_N rc=$rc kind=$kind session_age=$age session_age_h=$(fmt_dur $age) was_up=$up"
     sup_log "openconnect 已退出（rc=$rc，原因：$kind，本次会话 $(fmt_dur $age)）"
     tail -n 4 "$SESSION_LOG" 2>/dev/null | while IFS= read -r l; do ev "OCLAST $l"; done
@@ -2091,7 +2155,7 @@ _supervise() {
     local -a recent=(); local t
     for t in "${attempts[@]}"; do [ $(( $(now_s) - t )) -lt 3600 ] && recent+=("$t"); done
     attempts=("${recent[@]}")
-    if [ "$kind" != planned ] && [ "${#attempts[@]}" -ge "${LIVE[MAX_PER_HOUR]}" ]; then
+    if [ "$kind" != planned ] && [ "$paced" = 0 ] && [ "${#attempts[@]}" -ge "${LIVE[MAX_PER_HOUR]}" ]; then
       local w=$(( attempts[0] + 3600 - $(now_s) )); [ $w -lt $delay ] || delay=$w
       ev "SUP rate-limited attempts_last_hour=${#attempts[@]} wait=${delay}s"; sup_log "1 小时内已重连 ${#attempts[@]} 次，等待 ${delay}s"
     fi
@@ -2226,10 +2290,18 @@ cmd_start() { # $1=1 交互确认  $2=1 重启：确认和检查都通过后，�
   start_follow || rc=$?
   sep
   case $rc in
-    0) [ "$job" != none ] && atrm "$job" 2>/dev/null && log "连接稳定，已取消保底任务"
+    0) local eg=0; start_probe || eg=$?
+       if [ $eg = 1 ]; then
+         if [ "$EG_KIND" = extra ]; then log_warn "已登录 VPN，但附加探测地址访问不了。"; else log_warn "已登录 VPN，但访问不了公网。"; fi
+         echo "   后台会继续重试，间隔逐步拉长到 1 小时。"
+         echo "   查原因：ocm doctor    放弃：ocm stop"
+         [ "$job" = none ] || log_warn "保底任务保留：到时会自动停止 VPN。"
+         ev "MARK ocm start result=no-egress probe=$EG_KIND:$EG_CODE"; return 4
+       fi
+       [ "$job" != none ] && atrm "$job" 2>/dev/null && log "连接稳定，已取消保底任务"
        start_result; return 0 ;;
     2) log_warn "${START_TIMEOUT} 秒内还没连上，后台仍在按退避策略重试。查看：ocm status / ocm log tail；放弃：ocm stop"
-       [ "$job" != none ] && atrm "$job" 2>/dev/null; return 1 ;;
+       [ "$job" = none ] || log_warn "保底任务保留：到时会自动停止 VPN。"; return 1 ;;
     *) log_err "启动失败（$(get_phase)）。完整输出：$LAUNCH_LOG"
        [ "$job" != none ] && atrm "$job" 2>/dev/null; return 1 ;;
   esac
@@ -2250,18 +2322,35 @@ start_follow() {
   done
 }
 
+# 连上之后确认出口：立即、再隔 5 秒、再隔 8 秒各试一次，总共不超过 25 秒。返回 0=通 1=不通 2=不检查；方式放在 EG_KIND
+start_probe() {
+  local d=0 at="" su="" sp="" t0 last gap
+  if _tun_default "${CFG[MODE]}"; then d=1; fi
+  EG_KIND=$(egress_kind "${CFG[MODE]}" $d); EG_CODE=""
+  [ "$EG_KIND" != none ] || return 2
+  [ "${CFG[MODE]}" = default ] || at="127.0.0.1:${CFG[SOCKS_PORT]}"
+  if [ "${CFG[MODE]}" = netns ]; then su=${CFG[SOCKS_USER]}; sp=${CFG[SOCKS_PASS]}; fi
+  t0=$(now_s); last=$t0
+  for gap in 0 5 8; do
+    while [ "$(now_s)" -lt $((last + gap)) ]; do sleep 1; done
+    last=$(now_s)
+    if egress_probe "$EG_KIND" "$at" "$su" "$sp" 5 $((t0 + 25)); then return 0; fi
+  done
+  return 1
+}
+
 start_result() {
-  local code eg su="" sp=""
+  local eg="" su="" sp="" more=""
   case "${CFG[MODE]}" in
     netns|ocproxy)
       if [ "${CFG[MODE]}" = netns ]; then su=${CFG[SOCKS_USER]}; sp=${CFG[SOCKS_PASS]}; fi
-      code=$(_curl_socks "127.0.0.1:${CFG[SOCKS_PORT]}" "$su" "$sp" -s -o /dev/null -w '%{http_code}' --max-time 10 http://www.gstatic.com/generate_204 2>/dev/null || true)
-      eg=$(_pub_ip -4 "127.0.0.1:${CFG[SOCKS_PORT]}" "$su" "$sp" 2>/dev/null || echo "查询失败")
-      log "VPN 已连接：SOCKS5 ${CFG[LISTEN]}:${CFG[SOCKS_PORT]}  探针 ${code:-无}  VPN 出口 ${eg}"
+      if [ "$EG_KIND" = public ]; then eg=$(_pub_ip -4 "127.0.0.1:${CFG[SOCKS_PORT]}" "$su" "$sp" 2>/dev/null || echo "查询失败"); more="  VPN 出口 ${eg}"; fi
+      log "VPN 已连接：SOCKS5 ${CFG[LISTEN]}:${CFG[SOCKS_PORT]}${EG_CODE:+  探针 ${EG_CODE}}${more}"
       [ "${CFG[LISTEN]}" = 127.0.0.1 ] && log_info "从自己电脑使用：ssh -N -L ${CFG[SOCKS_PORT]}:127.0.0.1:${CFG[SOCKS_PORT]} <你的VPS>，再把浏览器代理设为 SOCKS5 127.0.0.1:${CFG[SOCKS_PORT]}"
       ;;
-    default) log "VPN 已连接（全局模式），本机出口：$(_pub_ip -4 2>/dev/null || echo 查询失败)" ;;
+    default) if [ "$EG_KIND" = public ]; then eg=$(_pub_ip -4 2>/dev/null || echo "查询失败"); log "VPN 已连接（全局模式），本机出口：${eg}"; else log "VPN 已连接（全局模式）"; fi ;;
   esac
+  if [ "$EG_KIND" = none ] && [ "${CFG[EGRESS_CHECK]}" = auto ]; then log_info "此 VPN 只接管部分网段，不检查公网出口。"; fi
   ev "MARK ocm start result=ok egress=${eg:-?}"
 }
 
@@ -2297,7 +2386,7 @@ stop_vpn() { cmd_stop; }   # 兼容旧调用名（卸载流程等）
 # ============================================================================
 INTERVAL=30; FAST_INTERVAL=5; FAST_WINDOW=180; IDLE_INTERVAL=120; WATCH_STEP=5
 STARTUP_GRACE=90; BAD_CONFIRM=2
-PROBE_URL=http://www.gstatic.com/generate_204; EXTRA_PROBE_URL=""
+EXTRA_PROBE_URL=""
 TUN_PING_TARGET=1.1.1.1; EGRESS_EVERY=10; HOST_EGRESS_TTL=1800; HEARTBEAT_EVERY=21600
 ROTATE_BYTES=2097152; KEEP_SAMPLES=150; KEEP_EVENTS=60; KEEP_OCLOG=60; KEEP_INCIDENTS=400
 MAX_TOTAL_MB=300; MIN_FREE_MB=400
@@ -2364,7 +2453,11 @@ cmd_status() {
   fi
   if [ -r "$WATCH_LIB/current" ]; then
     read -r st wsince rest < "$WATCH_LIB/current"
+    local el; if el=$(egress_line); then printf '诊断判定  : %s\n' "$el"
+    else
     printf '诊断判定  : %s（已持续 %s）\n' "$st" "$(fmt_dur $(( $(now_s) - wsince )))"
+      case "$st $rest" in "UP "*" chk=none"*) [ "${CFG[EGRESS_CHECK]}" != auto ] || echo "            此 VPN 只接管部分网段，不检查公网出口。" ;; esac
+    fi
     local eg; eg=$(grep -o ' eg=[0-9.]*' "$SAMPLES" 2>/dev/null | tail -n1 | cut -d= -f2 || true)
     [ -n "$eg" ] && printf '最近测得出口: %s\n' "$eg"
     [ "$verbose" = -v ] && printf '最新采样  : %s\n' "$rest"
@@ -2440,19 +2533,21 @@ ping_stat() { # 原始 ping -q 输出
 
 # ---------------- 读取 ocm 状态 ----------------
 read_state() {
-  ST_HAVE=0; ST_MODE=""; ST_PROTO=""; ST_PORT=""; ST_FWD=""; ST_USER=""; ST_PASS=""; ST_LISTEN=""
+  ST_HAVE=0; ST_MODE=""; ST_PROTO=""; ST_PORT=""; ST_FWD=""; ST_USER=""; ST_PASS=""
   [ -r "$STATE_FILE" ] || return 0
   ST_HAVE=1
   local k v
   while IFS='=' read -r k v; do
     case "$k" in
       MODE) ST_MODE=$v ;; VPN_PROTOCOL) ST_PROTO=$v ;; SOCKS_PORT) ST_PORT=$v ;;
-      FORWARDER) ST_FWD=$v ;; LISTEN_ADDR) ST_LISTEN=$v ;;
+      FORWARDER) ST_FWD=$v ;;
     esac
-  done < <(grep -aE '^(MODE|VPN_PROTOCOL|SOCKS_PORT|FORWARDER|LISTEN_ADDR)=' "$STATE_FILE" 2>/dev/null)
+  done < <(grep -aE '^(MODE|VPN_PROTOCOL|SOCKS_PORT|FORWARDER)=' "$STATE_FILE" 2>/dev/null)
   if grep -aq '^SOCKS_USER=' "$STATE_FILE" 2>/dev/null; then
     # 值经 %q 转义，ocm 自己就是 source 这个文件的；在子 shell 里 source，只取这两项
+    # shellcheck disable=SC1090  # 同上：运行时才有的状态文件
     ST_USER=$( . "$STATE_FILE" >/dev/null 2>&1; printf '%s' "${SOCKS_USER:-}" )
+    # shellcheck disable=SC1090  # 同上
     ST_PASS=$( . "$STATE_FILE" >/dev/null 2>&1; printf '%s' "${SOCKS_PASS:-}" )
   fi
   [[ "$ST_PORT" =~ ^[0-9]+$ ]] || ST_PORT=""
@@ -2463,7 +2558,7 @@ declare -A PREV=()
 TICK=0
 OC_START=0; OC_START_PID=""; S_SESS="-"
 HOST_EG="-"; HOST_EG_AT=0
-LAST_SOCKS_EG="-"; FALLBACK=0
+FALLBACK=0
 BAD_STREAK=0
 GW_HOST=""
 
@@ -2492,7 +2587,7 @@ sample() {
   if [ "$ST_MODE" = netns ] || { [ -z "$ST_MODE" ] && [ $S_NS = 1 ]; }; then IPN=(ip -n "$NETNS_NAME"); fi
   # ocproxy 不建内核 tun；宿主上别的程序的 tun（组网等）不能算成 VPN 的
   case "$ST_MODE" in ocproxy|"") [ $S_NS = 1 ] || want_tun=0 ;; esac
-  S_TUN="-"; S_TUNST="-"; S_TUNIP="-"; S_RX="-"; S_TX="-"; S_DEFTUN=0
+  S_TUN="-"; S_TUNST="-"; S_TUNIP="-"; S_RX="-"; S_TX="-"; S_DEFTUN=0; S_ANYTUN=0
   if [ $want_tun = 1 ] && { [ "${IPN[1]:-}" != "-n" ] || [ $S_NS = 1 ]; }; then
     local links; links=$(timeout 3 "${IPN[@]}" -o link show 2>/dev/null)
     if [ "$ST_MODE" = default ]; then S_TUN=$(grep -o "$OC_TUN_DEFAULT" <<<"$links" | head -n1)
@@ -2510,7 +2605,8 @@ sample() {
     else
       PREV[rx]=""; PREV[tx]=""
     fi
-    timeout 3 "${IPN[@]}" route show default 2>/dev/null | grep -q 'dev tun' && S_DEFTUN=1
+    _tun_default "${ST_MODE:-netns}" && S_DEFTUN=1
+    [ $S_NS = 1 ] && _tun_any && S_ANYTUN=1
   fi
 
   # --- SOCKS 可用性（经代理真实发起一次 HTTP） ---
@@ -2519,12 +2615,15 @@ sample() {
   if [ -n "$ST_PORT" ]; then
     S_LISTEN=$(ss -Hlnt "sport = :$ST_PORT" 2>/dev/null | wc -l)
     proxy="127.0.0.1:${ST_PORT}"
-    local out
-    out=$(_curl_socks "$proxy" "$ST_USER" "$ST_PASS" -s -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 5 --max-time 10 "$PROBE_URL" 2>/dev/null)
-    S_SOCKS=${out%% *}; S_SOCKS=${S_SOCKS:-000}
-    S_SOCKSMS=$(awk -v t="${out##* }" 'BEGIN{printf "%d", t*1000}')
-    if [ -n "$EXTRA_PROBE_URL" ]; then
-      S_XPROBE=$(_curl_socks "$proxy" "$ST_USER" "$ST_PASS" -s -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 12 "$EXTRA_PROBE_URL" 2>/dev/null); S_XPROBE=${S_XPROBE:-000}
+  fi
+  # 出口检查。不检查（none）时既不判断、也不发请求；公网检查时，额外探测 URL 照旧只记录
+  S_CHK=$(egress_kind "$ST_MODE" "$S_DEFTUN"); S_EGOK="-"
+  if [ "$S_OCPID" != "-" ] && [ "$S_CHK" != none ] && { [ -n "$proxy" ] || [ "$ST_MODE" = default ]; }; then
+    if egress_probe "$S_CHK" "$proxy" "$ST_USER" "$ST_PASS" 8; then S_EGOK=1; else S_EGOK=0; fi
+    if [ "$S_CHK" = extra ]; then S_XPROBE=$EG_CODE
+    else
+      S_SOCKS=$EG_CODE; S_SOCKSMS=$EG_MS
+      if [ -n "$proxy" ] && [ -n "$EXTRA_PROBE_URL" ]; then S_XPROBE=$(_curl_socks "$proxy" "$ST_USER" "$ST_PASS" -s -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 12 "$EXTRA_PROBE_URL" 2>/dev/null); S_XPROBE=${S_XPROBE:-000}; fi
     fi
   fi
 
@@ -2567,7 +2666,7 @@ sample() {
 
   # --- 出口 IP（低频）：经 SOCKS 的出口 vs 宿主出口；相同 = 代理没走 VPN ---
   S_EG="-"; S_NSDNS="-"
-  if [ -n "$proxy" ] && { [ $((TICK % EGRESS_EVERY)) -eq 1 ] || [ "${FORCE_EGRESS:-0}" = 1 ]; }; then
+  if [ -n "$proxy" ] && [ "$S_CHK" = public ] && { [ $((TICK % EGRESS_EVERY)) -eq 1 ] || [ "${FORCE_EGRESS:-0}" = 1 ]; }; then
     if [ "$HOST_EG" = "-" ] || [ $((S_E - HOST_EG_AT)) -ge "$HOST_EGRESS_TTL" ]; then
       local h; h=$(curl -4 -s --max-time 6 https://api.ipify.org 2>/dev/null || true)
       [ -z "$h" ] && h=$(curl -4 -s --max-time 6 https://ifconfig.me/ip 2>/dev/null || true)
@@ -2576,14 +2675,14 @@ sample() {
     S_EG=$(_curl_socks "$proxy" "$ST_USER" "$ST_PASS" -4 -s --connect-timeout 5 --max-time 10 https://api.ipify.org 2>/dev/null || true)
     [[ "$S_EG" =~ ^[0-9.]+$ ]] || S_EG="FAIL"
     if [ "$S_EG" != FAIL ]; then
-      LAST_SOCKS_EG=$S_EG
-      if [ "$HOST_EG" != "-" ] && [ "$S_EG" = "$HOST_EG" ]; then FALLBACK=1; else FALLBACK=0; fi
+      # 只在默认路由经隧道时才能这样判断：只接管部分网段的 VPN，公网出口本来就是本机
+      if [ $S_DEFTUN = 1 ] && [ "$HOST_EG" != "-" ] && [ "$S_EG" = "$HOST_EG" ]; then FALLBACK=1; else FALLBACK=0; fi
     fi
     if [ $S_NS = 1 ]; then
       if timeout 5 ip netns exec "$NETNS_NAME" getent ahostsv4 www.gstatic.com >/dev/null 2>&1; then S_NSDNS=ok; else S_NSDNS=FAIL; fi
     fi
   fi
-  [ -z "$proxy" ] && FALLBACK=0
+  if [ -z "$proxy" ] || [ "$S_CHK" != public ] || [ $S_DEFTUN = 0 ]; then FALLBACK=0; fi
   S_FB="-"
   if [ -r "$FB_STATE_FILE" ]; then local _fa _fn; read -r _ _fa _fn < "$FB_STATE_FILE"; S_FB="${_fn// /_}@${_fa}"; fi
 
@@ -2607,14 +2706,18 @@ sample() {
       [ $S_NS = 1 ] || pr="${pr}netns-missing,"
       [ "$S_TUN" = "-" ] && pr="${pr}tun-missing,"
       [ "$S_TUN" != "-" ] && [ "$S_TUNST" != UP ] && pr="${pr}tun-down,"
-      [ $S_DEFTUN = 1 ] || pr="${pr}no-default-via-tun,"
+      [ $S_ANYTUN = 1 ] || pr="${pr}no-route-via-tun,"
+      local gp; gp=$(cat "$GOST_PID_FILE" 2>/dev/null || true); { [ -z "$gp" ] || kill -0 "$gp" 2>/dev/null; } || pr="${pr}gost-gone,"
       [ "$S_NAT" -ge 1 ] 2>/dev/null || pr="${pr}masquerade-missing,"
       [ "$S_FWD" = 1 ] || pr="${pr}ip_forward-off,"
+    elif [ "$ST_MODE" = default ] && [ "$S_TUNST" != UP ]; then pr="tun-missing,"
     fi
     if [ -n "$ST_PORT" ]; then
-      [ "$S_LISTEN" -ge 1 ] 2>/dev/null || pr="${pr}socks-not-listening,"
-      [[ "$S_SOCKS" =~ ^[23] ]] || pr="${pr}socks-probe-fail(${S_SOCKS}),"
+      # iptables 转发没有监听进程，不能按监听判断
+      [ "$ST_FWD" = iptables ] || [ "$S_LISTEN" -ge 1 ] 2>/dev/null || pr="${pr}socks-not-listening,"
     fi
+    # 进程、网卡、代理都正常，只是出口不通 = 能登录但上不了网
+    [ "$S_EGOK" != 0 ] || pr="${pr}no-egress(${S_CHK}:${EG_CODE}),"
     if [ -n "$pr" ]; then
       REASON=${pr%,}
       if [[ "$S_OCAGE" =~ ^[0-9]+$ ]] && [ "$S_OCAGE" -lt "$STARTUP_GRACE" ]; then CAND=STARTING; else CAND=DEGRADED; fi
@@ -2625,11 +2728,11 @@ sample() {
     fi
   fi
 
-  LINE=$(printf '%s st=%s mode=%s proto=%s oc=%s age=%s sess=%s ocn=%s gost=%s socat=%s tun=%s/%s ip=%s deftun=%s rx=%s tx=%s listen=%s socks=%s/%sms xprobe=%s tping=%s gw=%s gwtcp=%s gwping=%s hping=%s nat=%s fwd=%s veth=%s retr=%s tmo=%s eg=%s nsdns=%s fb=%s mem=%sMB%s' \
+  LINE=$(printf '%s st=%s mode=%s proto=%s oc=%s age=%s sess=%s ocn=%s gost=%s socat=%s tun=%s/%s ip=%s deftun=%s rx=%s tx=%s listen=%s socks=%s/%sms xprobe=%s tping=%s gw=%s gwtcp=%s gwping=%s hping=%s nat=%s fwd=%s veth=%s retr=%s tmo=%s eg=%s nsdns=%s fb=%s anytun=%s chk=%s mem=%sMB%s' \
     "$S_TS" "$CAND" "${ST_MODE:--}" "${ST_PROTO:--}" "$S_OCPID" "$S_OCAGE" "$S_SESS" "$S_OCN" "$S_GOST" "$S_SOCAT" \
     "$S_TUN" "$S_TUNST" "$S_TUNIP" "$S_DEFTUN" "$S_RX" "$S_TX" "$S_LISTEN" "$S_SOCKS" "$S_SOCKSMS" "$S_XPROBE" \
     "$S_TPING" "$S_GWIP" "$S_GWTCP" "$S_GWPING" "$S_HPING" "$S_NAT" "$S_FWD" "$S_VETH" "$S_RETR" "$S_TMO" \
-    "$S_EG" "$S_NSDNS" "$S_FB" "$S_MEM" "$([ -n "$REASON" ] && printf ' why=%s' "$REASON")")
+    "$S_EG" "$S_NSDNS" "$S_FB" "$S_ANYTUN" "$S_CHK" "$S_MEM" "$([ -n "$REASON" ] && printf ' why=%s' "$REASON")")
 }
 
 # ---------------- 现场快照 ----------------
@@ -2681,6 +2784,63 @@ snapshot() { # 标签
   printf '%s' "$f"
 }
 
+# ---------------- 故障与软重连节奏 ----------------
+# 同一次故障里越等越久：第 1 次在故障满 DEGRADED_WAIT 时，之后从上一次软重连起算 5、15、30、60 分钟，再往后一直 60 分钟。
+# 连续 2 次采样正常才算恢复；恢复后 10 分钟内又坏，接着原来的级别走。状态存盘，观察服务重启后接着算。
+# 文件一行：故障开始（0=不在故障中） 已软重连次数 上次软重连 连续正常次数 恢复时刻 原因。只由观察服务写
+OUT_FILE="$WATCH_LIB/outage"
+OUT_START=0; OUT_LEVEL=0; OUT_KICK=0; OUT_OK=0; OUT_REC=0; OUT_WHY="-"; OUT_SAVED=""
+outage_load() { # 读不出或格式不对就当没有故障，返回 1
+  local l=""; IFS= read -r l < "$OUT_FILE" 2>/dev/null || true
+  OUT_START=0; OUT_LEVEL=0; OUT_KICK=0; OUT_OK=0; OUT_REC=0; OUT_WHY="-"
+  [[ "$l" =~ ^[0-9]{1,12}\ [0-9]{1,6}\ [0-9]{1,12}\ [0-9]{1,6}\ [0-9]{1,12}\ [^[:space:]]+$ ]] || return 1
+  read -r OUT_START OUT_LEVEL OUT_KICK OUT_OK OUT_REC OUT_WHY <<<"$l"; OUT_SAVED=$l
+}
+outage_save() {
+  local l="$OUT_START $OUT_LEVEL $OUT_KICK $OUT_OK $OUT_REC ${OUT_WHY//[[:space:]]/_}"
+  [ "$l" != "$OUT_SAVED" ] || return 0
+  ( umask 077; printf '%s\n' "$l" > "$OUT_FILE.tmp" ) 2>/dev/null && mv -f "$OUT_FILE.tmp" "$OUT_FILE" && OUT_SAVED=$l
+  return 0
+}
+outage_clear() { OUT_START=0; OUT_LEVEL=0; OUT_KICK=0; OUT_OK=0; OUT_REC=0; OUT_WHY="-"; OUT_SAVED=""; rm -f "$OUT_FILE"; }
+outage_due() { # 下一次软重连的时刻
+  local a=$((OUT_START + CFG[DEGRADED_WAIT])) w=3600
+  case "$OUT_LEVEL" in 0) echo $a; return ;; 1) w=300 ;; 2) w=900 ;; 3) w=1800 ;; esac
+  if [ $((OUT_KICK + w)) -gt $a ]; then echo $((OUT_KICK + w)); else echo $a; fi
+}
+# 每次采样调用一次。$1=现在 $2=当前状态 $3=本次采样结果 $4=异常从何时开始 $5=原因。返回 0 = 到时间该软重连了
+outage_step() {
+  local due=1
+  if [ "$3" = UP ]; then
+    if [ "$OUT_START" -gt 0 ]; then
+      OUT_OK=$((OUT_OK+1)); if [ $OUT_OK -ge 2 ]; then OUT_START=0; OUT_OK=0; OUT_REC=$1; fi
+    fi
+  elif [ "$2" = DEGRADED ]; then
+    if [ "$OUT_START" = 0 ]; then
+      if [ "$OUT_REC" = 0 ] || [ $(($1 - OUT_REC)) -gt 600 ]; then OUT_LEVEL=0; OUT_KICK=0; fi
+      OUT_START=$4; OUT_REC=0
+    fi
+    OUT_OK=0; OUT_WHY=${5:--}
+    [ "$1" -lt "$(outage_due)" ] || due=0
+  elif [ "$3" = STOPPED ]; then
+    case "$(get_phase)" in starting|connecting|reconnecting) : ;; *) outage_clear; return 1 ;; esac
+  else OUT_OK=0; fi
+  outage_save
+  return $due
+}
+outage_kicked() { OUT_LEVEL=$((OUT_LEVEL+1)); OUT_KICK=$1; outage_save; }
+# 状态页用：能登录但出不了公网时的一句话；不是这种情况返回 1。$1=括号前插入的内容（窄屏换行用，可省略）
+egress_line() {
+  local what="出不了公网" now d more=""
+  [ -f "$STATE_FILE" ] && outage_load && [ "$OUT_START" -gt 0 ] || return 1
+  case "$OUT_WHY" in "no-egress(extra"*) what="附加探测地址访问不了" ;; no-egress*) : ;; *) return 1 ;; esac
+  now=$(now_s); d=$(( $(outage_due) - now )); [ $d -ge 0 ] || d=0
+  if [ "${CFG[AUTO_RECONNECT]}" = on ]; then
+    if [ "$OUT_LEVEL" -gt 0 ]; then more="，第 ${OUT_LEVEL} 次重连，下次约 $(fmt_dur $d) 后"; else more="，约 $(fmt_dur $d) 后重连"; fi
+  fi
+  echo "已登录，但${what}${1:-}（已持续 $(fmt_dur $((now - OUT_START)))${more}）"
+}
+
 # ---------------- 主循环 ----------------
 _watch_loop() {
   watch_dirs
@@ -2689,6 +2849,7 @@ _watch_loop() {
 
   local status="" since=0 fast_until=0 last_hb=0 t0 dt nap now bad_start=0 bad_since=0 bad_from=""
   status="INIT"; since=$(now_s); last_hb=$since
+  outage_load || true
   FORCE_EGRESS=1
   while :; do
     t0=$(now_s)
@@ -2772,12 +2933,17 @@ _watch_loop() {
     fi
 
     # --- 软重连：openconnect 还在，但代理持续不通 / 出口回落到宿主 ---
+    # DEGRADED 的等待越来越长（见 outage_step）；出口变成本机（FALLBACK）仍是 20 秒后处理、两次至少隔 120 秒
+    local due=0 want="" req="" rp
+    [ $BAD_STREAK -ge "$BAD_CONFIRM" ] || bad_start=$now
+    # 故障期间用户重新 ocm start / restart 过：从头算起
+    rp=$(stat -c %Y "$RUN_PROFILE" 2>/dev/null || echo 0); [ $((OUT_START + OUT_REC)) = 0 ] || [ "$rp" -le $((OUT_START + OUT_REC)) ] || outage_clear
+    outage_step "$now" "$status" "$CAND" "$bad_start" "$REASON" && due=1
     if [ "${CFG[AUTO_RECONNECT]}" = on ] && [ "$S_OCPID" != "-" ] && [ "$(get_phase)" = up ] && svc_active; then
-      local want=""
-      [ "$status" = DEGRADED ] && [ $((now - since)) -ge "${CFG[DEGRADED_WAIT]}" ] && want="degraded-$((now - since))s:${REASON}"
-      [ "$status" = FALLBACK ] && [ $((now - since)) -ge 20 ] && want="fallback:${REASON}"
-      if [ -n "$want" ] && [ $((now - LAST_KICK)) -ge 120 ]; then
-        LAST_KICK=$now; touch "$RESTART_REQ"; kill -TERM "$S_OCPID" 2>/dev/null
+      if [ $due = 1 ]; then outage_kicked "$now"; req=pace; want="degraded-$((now - OUT_START))s:${REASON} n=$OUT_LEVEL next=$(fmt_dur $(( $(outage_due) - now )))"
+      elif [ "$status" = FALLBACK ] && [ $((now - since)) -ge 20 ] && [ $((now - LAST_KICK)) -ge 120 ]; then LAST_KICK=$now; req=fallback; want="fallback:${REASON}"; fi
+      if [ -n "$want" ]; then
+        printf '%s %s\n' "$req" "$want" > "$RESTART_REQ"; kill -TERM "$S_OCPID" 2>/dev/null
         ev "WATCH restart-request reason=$want pid=$S_OCPID"
       fi
     fi
@@ -3206,7 +3372,9 @@ show_status() {
     if [ -r "$WATCH_LIB/current" ]; then
       local st ws eg; read -r st ws _ < "$WATCH_LIB/current"
       eg=$(grep -o ' eg=[0-9.]*' "$SAMPLES" 2>/dev/null | tail -n1 | cut -d= -f2 || true)
+      local el; if el=$(egress_line $'\n      '); then echo -e "    ${C_YELLOW}${el}${C_RESET}"; else
       echo -e "    ${C_BOLD}诊断:${C_RESET} ${st}（$(fmt_dur $(( $(now_s) - ws )))）${eg:+   最近出口 ${eg}}"
+      fi
     fi
   else
     case "$ph" in
@@ -3329,7 +3497,7 @@ OpenConnect Master Manager v${VERSION}
   -h, --help               本帮助
 
 文件：设置 ${SETTINGS_FILE}   账户 ${ACCOUNTS_FILE}   回落代理 ${PROXIES_FILE}   日志 ${LOG_DIR}
-退出码：0 成功  1 失败  2 用法错误  3 已在运行 / 状态冲突
+退出码：0 成功  1 失败  2 用法错误  3 已在运行 / 状态冲突  4 已登录但出不了公网（后台继续重试）
 示例：
   ocm start -m netns -p nc -P 8585 --tls-only --save
   ocm log report 7
