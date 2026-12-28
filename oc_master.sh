@@ -1253,12 +1253,12 @@ _proxy_ip() {
   local h="$1" ip=""
   if [[ "$h" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then ip=$h
   elif [ "${h,,}" = localhost ]; then ip=127.0.0.1
-  else ip=$(timeout 5 getent ahostsv4 "$h" 2>/dev/null | awk 'NR==1{print $1}' || true); fi
+  else ip=$(timeout --foreground 5 getent ahostsv4 "$h" 2>/dev/null | awk 'NR==1{print $1}' || true); fi
   [ -n "$ip" ] || return 1
   [ "${2:-ns}" = ns ] && [[ "$ip" == 127.* ]] && ip=$VETH_HOST_IP
   printf '%s' "$ip"
 }
-_tcp_probe() { timeout 3 bash -c ">/dev/tcp/$1/$2" 2>/dev/null; }
+_tcp_probe() { timeout --foreground 3 bash -c ">/dev/tcp/$1/$2" 2>/dev/null; }
 # YAML 单引号字符串：密码里的任何字符都按原样生效
 _yaml_q() { local q="'"; printf "'%s'" "${1//$q/$q$q}"; }
 # 已装的 gost 是不是 v3（v2 不认配置文件的写法）
@@ -1874,7 +1874,7 @@ apply_service_prefs() {
 # ============================================================================
 SUP_STOP=0; OC_PID=""; GOST_PID=""; SESSION_N=0; EVER_UP=0; OC_START=0; UP_AT=0; PAUSED_REASON=""
 GW_NAME=""; GW_IP=""; LAUNCH_LOG=""
-declare -A LIVE=()
+declare -A LIVE=(); LIVE_AT=""
 OC_ARGS=(); OC_PREFIX=()
 OC_KEY_RE='dead peer|DPD|reconnect|terminat|closed|fail|error|expired|exiting|cancel|establish|unexpected|time ?out|rekey|lost|disconnect|logout|refused|unauthor|denied|ESP|DTLS|keepalive|idle|session|killed|signal|Configured as'
 
@@ -1886,12 +1886,14 @@ sup_log() {
 }
 # 守护类设置在运行中即时生效：每轮从设置文件重读，不影响本次连接参数
 live_reload() {
-  local k; local -A bak=()
+  local k; local -A bak=(); LIVE_AT=$(cfg_stamp)
   for k in "${!CFG[@]}"; do bak[$k]=${CFG[$k]}; done
   settings_load
-  for k in AUTO_RECONNECT BACKOFF MAX_PER_HOUR AUTH_FAIL_PAUSE SESSION_RESTART; do LIVE[$k]=${CFG[$k]}; done
+  for k in AUTO_RECONNECT BACKOFF MAX_PER_HOUR AUTH_FAIL_PAUSE SESSION_RESTART EGRESS_CHECK; do LIVE[$k]=${CFG[$k]}; done
   for k in "${!bak[@]}"; do CFG[$k]=${bak[$k]}; done
 }
+# 设置文件的版本号：每次保存都会换（保存是写临时文件再替换）
+cfg_stamp() { stat -c '%i %Y' "$SETTINGS_FILE" 2>/dev/null; }
 sup_proto() { echo "${VPN_ACC_PROTO:-${CFG[PROTOCOL]}}"; }
 
 sup_build_oc() {
@@ -2107,36 +2109,55 @@ _fb_stop_gost() {
   FB_GOST_PID=""; FB_KEY=""; rm -f "$FB_GOST_PID_FILE" "$FB_YAML"
   return 0
 }
-# 按设置选代理：auto＝按文件顺序第一个 TCP 连得上的；固定名称＝只认它。结果放在 FB_C_*
-fb_select() {
-  local want="${CFG[FALLBACK_PROXY]:-auto}" line ip
-  FB_C_NAME=""; FB_C_HOST=""; FB_C_IP=""; FB_C_PORT=""; FB_C_URL=""
-  while IFS= read -r line; do
-    proxy_parse "$line" || continue
+# 放到后台单独的进程组里执行并等它结束。等的途中收到停止信号就整组结束掉，不让 ocm stop 干等
+sup_run() {
+  local p rc; set -m; "$@" </dev/null & p=$!; set +m
+  wait "$p" 2>/dev/null; rc=$?
+  if [ "$SUP_STOP" = 1 ]; then kill -KILL -- "-$p" 2>/dev/null; wait "$p" 2>/dev/null; return 143; fi
+  return $rc
+}
+# 从 FB_LINES 里选出第一个能连上的，输出「第几行 IP」
+_fb_pick() {
+  local want="${CFG[FALLBACK_PROXY]:-auto}" i ip
+  for i in "${!FB_LINES[@]}"; do
+    proxy_parse "${FB_LINES[$i]}" || continue
     [ "$want" = auto ] || [ "$P_NAME" = "$want" ] || continue
     ip=$(_proxy_ip "$P_HOST" ns) || continue
     _tcp_probe "$ip" "$P_PORT" || continue
-    FB_C_NAME=$P_NAME; FB_C_HOST=$P_HOST; FB_C_IP=$ip; FB_C_PORT=$P_PORT; FB_C_URL=$P_URL
-    return 0
-  done < <(_proxies_lines)
+    echo "$i $ip"; return 0
+  done
   return 1
 }
-_fb_disengage() { # 原因
+# 按设置选代理：auto＝按文件顺序第一个 TCP 连得上的；固定名称＝只认它。结果放在 FB_C_*
+fb_select() {
+  local f="$RUN_DIR/fallback-pick" i="" ip=""; local -a FB_LINES=()
+  FB_C_NAME=""; FB_C_HOST=""; FB_C_IP=""; FB_C_PORT=""; FB_C_URL=""
+  mapfile -t FB_LINES < <(_proxies_lines)
+  if sup_run _fb_pick > "$f"; then read -r i ip < "$f"; fi
+  rm -f "$f"; [ -n "$i" ] && proxy_parse "${FB_LINES[$i]}" || return 1
+  FB_C_NAME=$P_NAME; FB_C_HOST=$P_HOST; FB_C_IP=$ip; FB_C_PORT=$P_PORT; FB_C_URL=$P_URL
+}
+_fb_disengage() { # 为什么停用
   _fb_redirect del
   if [ "$FB_ACTIVE" = 1 ]; then
     local d=$(( $(now_s) - FB_SINCE ))
-    ev "SUP fallback off reason=$1 proxy=${FB_NAME// /_} dur=$d dur_h=$(fmt_dur $d)"
+    ev "SUP fallback off reason=$FB_WHY cause=$1 proxy=${FB_NAME// /_} dur=$d dur_h=$(fmt_dur $d)"
     sup_log "回落代理已停用（${1}，用了 $(fmt_dur $d)）"
   fi
   FB_ACTIVE=0; FB_NAME=""; FB_ADDR=""; rm -f "$FB_STATE_FILE"
   return 0
 }
+# 第一行：起始时间 IP:端口 显示名。第二行：原因，egress＝能登录但出不了公网，down＝掉线。第三行 confirm：VPN 已恢复，确认稳定后切回
+fb_state_write() {
+  ( umask 077; { printf '%s %s %s\n%s\n' "$FB_SINCE" "$FB_ADDR" "$FB_NAME" "$FB_WHY"; [ "$FB_OK" = 0 ] || echo confirm; } > "$FB_STATE_FILE.tmp" ) && mv -f "$FB_STATE_FILE.tmp" "$FB_STATE_FILE"
+}
 fb_engage() {
   local -a NSX=("$IP_CMD" netns exec "$NETNS_NAME")
-  local key
+  local key was=$FB_ACTIVE old=$FB_NAME
   if ! fb_select; then
+    [ "$SUP_STOP" = 0 ] || return 1
     if [ "$FB_FAIL_NOTED" = 0 ]; then
-      ev "SUP fallback unavailable want=${CFG[FALLBACK_PROXY]:-auto}"
+      ev "SUP fallback unavailable want=${CFG[FALLBACK_PROXY]:-auto} reason=$(fb_reason)"
       sup_log "回落代理都连不上：VPN 恢复前代理暂时不可用（不会改走 VPS 出口）"; FB_FAIL_NOTED=1
     fi
     [ "$FB_ACTIVE" = 1 ] && _fb_disengage proxy-unreachable
@@ -2150,33 +2171,86 @@ fb_engage() {
       || { ev "SUP fallback config-failed proxy=${FB_C_NAME// /_}"; sup_log "回落代理「${FB_C_NAME}」：gost 生成配置失败"; return 1; }
     "${NSX[@]}" gost -C "$FB_YAML" >/dev/null 2>&1 &
     FB_GOST_PID=$!; echo "$FB_GOST_PID" > "$FB_GOST_PID_FILE"
-    sleep 1; rm -f "$FB_YAML"
+    sleep 1 & wait $! 2>/dev/null; rm -f "$FB_YAML"
     kill -0 "$FB_GOST_PID" 2>/dev/null || { ev "SUP fallback gost-failed proxy=${FB_C_NAME// /_}"; FB_GOST_PID=""; FB_KEY=""; return 1; }
     FB_KEY=$key
   fi
   [ "$FB_C_IP" = "$VETH_HOST_IP" ] || "$IP_CMD" -n "$NETNS_NAME" route replace "${FB_C_IP}/32" via "$VETH_HOST_IP" dev "$VETH_NS" 2>/dev/null
   "${NSX[@]}" iptables -w -C OUTPUT -d "$FB_C_IP" -p tcp --dport "$FB_C_PORT" -j ACCEPT 2>/dev/null \
     || "${NSX[@]}" iptables -w -I OUTPUT 1 -d "$FB_C_IP" -p tcp --dport "$FB_C_PORT" -j ACCEPT
-  _fb_redirect add || { ev "SUP fallback redirect-failed"; return 1; }
-  if [ "$FB_ACTIVE" = 0 ] || [ "$FB_NAME" != "$FB_C_NAME" ]; then
-    [ "$FB_ACTIVE" = 0 ] && FB_SINCE=$(now_s)
-    ev "SUP fallback on proxy=${FB_C_NAME// /_} addr=${FB_C_IP}:${FB_C_PORT}"
-    sup_log "VPN 不可用：新连接改走回落代理「${FB_C_NAME}」（${FB_C_IP}:${FB_C_PORT}）"
+  if [ $was = 0 ]; then FB_SINCE=$(now_s); FB_OK=0; FB_FAILS=0; FB_WHY=$(fb_reason); fi
+  FB_NAME=$FB_C_NAME; FB_ADDR="${FB_C_IP}:${FB_C_PORT}"
+  fb_state_write   # 先写再转：文件不在，就保证对外端口还没被转走
+  _fb_redirect add || { ev "SUP fallback redirect-failed"; [ $was = 1 ] || rm -f "$FB_STATE_FILE"; return 1; }
+  if [ $was = 0 ] || [ "$old" != "$FB_NAME" ]; then
+    ev "SUP fallback on proxy=${FB_NAME// /_} addr=$FB_ADDR reason=$FB_WHY"
+    if [ "$FB_WHY" = egress ]; then sup_log "VPN 出不了公网：新连接改走回落代理「${FB_NAME}」（$FB_ADDR）"
+    else sup_log "VPN 不可用：新连接改走回落代理「${FB_NAME}」（$FB_ADDR）"; fi
   fi
-  FB_ACTIVE=1; FB_NAME=$FB_C_NAME; FB_ADDR="${FB_C_IP}:${FB_C_PORT}"
-  printf '%s %s %s\n' "$FB_SINCE" "$FB_ADDR" "$FB_NAME" > "$FB_STATE_FILE"
+  FB_ACTIVE=1
   return 0
 }
 # VPN 不通期间每 10 秒看一次：没回落就尝试回落；正在用的代理断了就重选
 fb_tick() {
   [ "$FB_MODE" = 1 ] && [ "$EVER_UP" = 1 ] || return 0
+  if [ "$FB_ACTIVE" = 1 ] && [ "$FB_WHY" != egress ] && [ -e "$EGRESS_BAD" ]; then fb_to_egress; fi
   local now; now=$(now_s); [ "$now" -ge "$FB_NEXT" ] || return 0
   FB_NEXT=$((now + 10))
-  if [ "$FB_ACTIVE" = 1 ] && kill -0 "${FB_GOST_PID:-0}" 2>/dev/null && _tcp_probe "${FB_ADDR%:*}" "${FB_ADDR##*:}"; then return 0; fi
-  [ "$FB_ACTIVE" = 1 ] && ev "SUP fallback check-failed proxy=${FB_NAME// /_} → reselect"
+  if [ "$FB_ACTIVE" = 1 ] && kill -0 "${FB_GOST_PID:-0}" 2>/dev/null && sup_run _tcp_probe "${FB_ADDR%:*}" "${FB_ADDR##*:}"; then return 0; fi
+  [ "$SUP_STOP" = 0 ] || return 0
+  [ "$FB_ACTIVE" = 1 ] && ev "SUP fallback check-failed proxy=${FB_NAME// /_} reason=$FB_WHY → reselect"
   fb_engage || true
   return 0
 }
+
+# 登录着的时候也要管回落代理。接通的原因有两种：
+#   down    掉线。重新登录后每 5 秒测一次 VPN 本身，通 1 次就切回；连续 3 次不通，说明登录了也出不了公网，改按 egress
+#   egress  出不了公网（$EGRESS_BAD 存在）。每 30 秒测一次，连续 2 次通才切回：这种情况常常时好时坏
+# 出口检查不看公网时（只看附加地址、部分网段、不检查），没法判断公网通不通，登录着就切回。
+# 只有这里决定切回；$EGRESS_BAD 由这里在确认恢复后删除
+FB_WHY=""; FB_OK=0; FB_FAILS=0; FB_PROBE=""; FB_PROBE_AT=0; FB_DEF=0
+fb_reason() { if [ -e "$EGRESS_BAD" ]; then echo egress; else echo down; fi; }
+fb_to_egress() {
+  ev "SUP fallback reason-changed proxy=${FB_NAME// /_} from=$FB_WHY reason=egress"
+  FB_WHY=egress; FB_OK=0; _fb_probe_kill; FB_PROBE_AT=$(( $(now_s) + 30 )); fb_state_write
+}
+_fb_probe_start() { set -m; vprobe public "${CFG[SOCKS_PORT]}" "${CFG[SOCKS_USER]}" "${CFG[SOCKS_PASS]}" 5 </dev/null >/dev/null 2>&1 & FB_PROBE=$!; set +m; }
+_fb_probe_kill() { [ -n "$FB_PROBE" ] || return 0; kill -KILL -- "-$FB_PROBE" 2>/dev/null; wait "$FB_PROBE" 2>/dev/null; FB_PROBE=""; }
+# 出口检查现在是不是看公网。方式用运行中的最新值；默认路由是否经隧道用登录时记下的：登出途中路由会先没掉，不能当成改了方式
+_fb_public() { [ "$(CFG[EGRESS_CHECK]=${LIVE[EGRESS_CHECK]:-auto}; egress_kind netns "$FB_DEF")" = public ]; }
+fb_probed() { # $1=0 通
+  if [ "$1" != 0 ]; then
+    if [ "$FB_OK" != 0 ]; then FB_OK=0; [ "$FB_ACTIVE" = 0 ] || fb_state_write; fi
+    [ "$FB_WHY" = down ] && [ "$FB_ACTIVE" = 1 ] && [ "$PLANNED_SENT" = 0 ] && [ ! -e "$RESTART_REQ" ] || return 0
+    FB_FAILS=$((FB_FAILS+1)); [ $FB_FAILS -ge 3 ] || return 0
+    egress_bad_write supervisor; fb_to_egress; return 0
+  fi
+  FB_OK=$((FB_OK+1)); FB_FAILS=0
+  if [ -e "$EGRESS_BAD" ]; then
+    if [ $FB_OK -lt 2 ]; then [ "$FB_ACTIVE" = 0 ] || fb_state_write; return 0; fi
+    rm -f "$EGRESS_BAD"; ev "SUP egress-ok"
+  fi
+  _fb_disengage vpn-up
+}
+fb_up_tick() {
+  [ "$FB_MODE" = 1 ] || return 0
+  local now rc
+  if [ "$FB_ACTIVE" = 0 ] && [ ! -e "$EGRESS_BAD" ]; then _fb_probe_kill; return 0; fi
+  [ "$(cfg_stamp)" = "$LIVE_AT" ] || live_reload
+  if ! _fb_public; then _fb_probe_kill; rm -f "$EGRESS_BAD"; _fb_disengage check-not-public; return 0; fi
+  fb_tick; [ "$SUP_STOP" = 0 ] || return 0
+  if [ -n "$FB_PROBE" ]; then
+    kill -0 "$FB_PROBE" 2>/dev/null && return 0
+    wait "$FB_PROBE" 2>/dev/null; rc=$?; FB_PROBE=""; fb_probed $rc
+    [ "$FB_ACTIVE" = 1 ] || [ -e "$EGRESS_BAD" ] || return 0
+  fi
+  now=$(now_s); [ "$now" -ge "$FB_PROBE_AT" ] || return 0
+  FB_PROBE_AT=$((now + 5)); [ ! -e "$EGRESS_BAD" ] || FB_PROBE_AT=$((now + 30))
+  _fb_probe_start
+}
+# 登录后：重新开始数，马上测一次；故障还在（包括 supervisor 崩溃后被拉起）就马上接通
+fb_on_up() { FB_DEF=0; if _tun_default netns; then FB_DEF=1; fi; FB_OK=0; FB_FAILS=0; FB_PROBE_AT=0; [ "$FB_ACTIVE" = 1 ] || FB_NEXT=0; fb_up_tick; }
+fb_on_exit() { _fb_probe_kill; if [ "$FB_OK" != 0 ]; then FB_OK=0; [ "$FB_ACTIVE" = 0 ] || fb_state_write; fi; }
 
 # 重连前恢复网络基线。openconnect 被 kill -9 / 崩溃时来不及运行 vpnc-script 的 disconnect：
 # netns 里默认路由还指向已消失的 tun、resolv.conf 还是 VPN 的 DNS，下一次连接连网关域名都解析不了
@@ -2273,10 +2347,10 @@ sup_on_up() {
       sup_start_proxy || { ev "SUP proxy-failed"; SUP_STOP=1; PAUSED_REASON="failed:proxy"; return 1; }
     fi
   fi
-  [ "$FB_MODE" = 1 ] && _fb_disengage vpn-up
   set_phase up
   ev "SUP up session=$SESSION_N took=${took}s pid=$OC_PID"
   sup_log "隧道已就绪（第 $SESSION_N 次连接，用时 ${took}s）"
+  if [ "$FB_MODE" = 1 ]; then fb_on_up; fi
   return 0
 }
 
@@ -2341,7 +2415,8 @@ _supervise() {
         [ $up = 0 ] && { fb_tick; sup_fwd_tick; }
         interval=1
       else
-        sup_check_children; sup_planned_check; interval=3; [ "$PLANNED_SENT" -gt 0 ] && interval=1
+        sup_check_children; sup_planned_check; fb_up_tick; interval=3
+        if [ "$PLANNED_SENT" -gt 0 ] || [ -n "$FB_PROBE" ] || { [ "$FB_ACTIVE" = 1 ] && [ "$FB_WHY" = down ]; }; then interval=1; fi
       fi
       sleep "$interval" & wait $! 2>/dev/null
     done
@@ -2352,7 +2427,7 @@ _supervise() {
     set_phase reconnecting   # 立刻反映掉线，不要在判断原因的这几秒里仍显示 up
     rm -f "$PID_FILE"
     hostnet_recover          # 整机模式：openconnect 一退出就把网络恢复，不等下次重连
-    [ "$FB_MODE" = 1 ] && { FB_NEXT=0; fb_tick; }   # 立刻回落，不等判断原因与退避
+    [ "$FB_MODE" = 1 ] && { fb_on_exit; FB_NEXT=0; fb_tick; }   # 立刻回落，不等判断原因与退避
     sleep 1   # 让日志管道把 openconnect 最后几行写完，再判断退出原因
     # 观察服务按节奏发起的软重连（请求文件以 pace 开头）间隔本来就越来越长，不占每小时次数
     paced=0; [ "$(head -c 5 "$RESTART_REQ" 2>/dev/null)" = "pace " ] && paced=1
@@ -2394,7 +2469,7 @@ _supervise() {
   done
 
   # --- 停止：先让 openconnect 登出，再拆代理与网络 ---
-  set_phase stopping
+  set_phase stopping; _fb_probe_kill
   if [ -n "$OC_PID" ] && kill -0 "$OC_PID" 2>/dev/null; then
     sup_log "正在登出 openconnect..."; kill -TERM "$OC_PID" 2>/dev/null; _wait_pid_gone "$OC_PID"
   fi
@@ -3109,8 +3184,10 @@ _watch_loop() {
   status="INIT"; since=$(now_s); last_hb=$since; hs=$since
   outage_load || true
   FORCE_EGRESS=1
+  local cs cfg_at; cfg_at=$(cfg_stamp)
   while :; do
     t0=$(now_s)
+    cs=$(cfg_stamp); [ "$cs" = "$cfg_at" ] || { watch_reload_cfg; cfg_at=$cs; }   # 设置改过就马上重读：改了出口检查，这一次就按新的来
     sample
     FORCE_EGRESS=0
     now=$S_E

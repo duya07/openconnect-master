@@ -1253,12 +1253,12 @@ _proxy_ip() {
   local h="$1" ip=""
   if [[ "$h" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then ip=$h
   elif [ "${h,,}" = localhost ]; then ip=127.0.0.1
-  else ip=$(timeout 5 getent ahostsv4 "$h" 2>/dev/null | awk 'NR==1{print $1}' || true); fi
+  else ip=$(timeout --foreground 5 getent ahostsv4 "$h" 2>/dev/null | awk 'NR==1{print $1}' || true); fi
   [ -n "$ip" ] || return 1
   [ "${2:-ns}" = ns ] && [[ "$ip" == 127.* ]] && ip=$VETH_HOST_IP
   printf '%s' "$ip"
 }
-_tcp_probe() { timeout 3 bash -c ">/dev/tcp/$1/$2" 2>/dev/null; }
+_tcp_probe() { timeout --foreground 3 bash -c ">/dev/tcp/$1/$2" 2>/dev/null; }
 # YAML single-quoted string: every character of the password is taken literally
 _yaml_q() { local q="'"; printf "'%s'" "${1//$q/$q$q}"; }
 # Is the installed gost v3? (v2 does not understand this config format)
@@ -1874,7 +1874,7 @@ apply_service_prefs() {
 # ============================================================================
 SUP_STOP=0; OC_PID=""; GOST_PID=""; SESSION_N=0; EVER_UP=0; OC_START=0; UP_AT=0; PAUSED_REASON=""
 GW_NAME=""; GW_IP=""; LAUNCH_LOG=""
-declare -A LIVE=()
+declare -A LIVE=(); LIVE_AT=""
 OC_ARGS=(); OC_PREFIX=()
 OC_KEY_RE='dead peer|DPD|reconnect|terminat|closed|fail|error|expired|exiting|cancel|establish|unexpected|time ?out|rekey|lost|disconnect|logout|refused|unauthor|denied|ESP|DTLS|keepalive|idle|session|killed|signal|Configured as'
 
@@ -1886,12 +1886,14 @@ sup_log() {
 }
 # Supervisor settings take effect live: re-read from the settings file every round, without touching this connection's parameters
 live_reload() {
-  local k; local -A bak=()
+  local k; local -A bak=(); LIVE_AT=$(cfg_stamp)
   for k in "${!CFG[@]}"; do bak[$k]=${CFG[$k]}; done
   settings_load
-  for k in AUTO_RECONNECT BACKOFF MAX_PER_HOUR AUTH_FAIL_PAUSE SESSION_RESTART; do LIVE[$k]=${CFG[$k]}; done
+  for k in AUTO_RECONNECT BACKOFF MAX_PER_HOUR AUTH_FAIL_PAUSE SESSION_RESTART EGRESS_CHECK; do LIVE[$k]=${CFG[$k]}; done
   for k in "${!bak[@]}"; do CFG[$k]=${bak[$k]}; done
 }
+# Version of the settings file: it changes on every save (a save writes a temporary file and swaps it in)
+cfg_stamp() { stat -c '%i %Y' "$SETTINGS_FILE" 2>/dev/null; }
 sup_proto() { echo "${VPN_ACC_PROTO:-${CFG[PROTOCOL]}}"; }
 
 sup_build_oc() {
@@ -2107,36 +2109,55 @@ _fb_stop_gost() {
   FB_GOST_PID=""; FB_KEY=""; rm -f "$FB_GOST_PID_FILE" "$FB_YAML"
   return 0
 }
-# Pick a proxy per the settings: auto = the first one in file order that accepts a TCP connection; fixed name = only that one. Result goes into FB_C_*
-fb_select() {
-  local want="${CFG[FALLBACK_PROXY]:-auto}" line ip
-  FB_C_NAME=""; FB_C_HOST=""; FB_C_IP=""; FB_C_PORT=""; FB_C_URL=""
-  while IFS= read -r line; do
-    proxy_parse "$line" || continue
+# Run in the background in its own process group and wait. If a stop signal arrives meanwhile, kill the whole group so ocm stop does not have to wait
+sup_run() {
+  local p rc; set -m; "$@" </dev/null & p=$!; set +m
+  wait "$p" 2>/dev/null; rc=$?
+  if [ "$SUP_STOP" = 1 ]; then kill -KILL -- "-$p" 2>/dev/null; wait "$p" 2>/dev/null; return 143; fi
+  return $rc
+}
+# Pick the first reachable one from FB_LINES and print "line-index IP"
+_fb_pick() {
+  local want="${CFG[FALLBACK_PROXY]:-auto}" i ip
+  for i in "${!FB_LINES[@]}"; do
+    proxy_parse "${FB_LINES[$i]}" || continue
     [ "$want" = auto ] || [ "$P_NAME" = "$want" ] || continue
     ip=$(_proxy_ip "$P_HOST" ns) || continue
     _tcp_probe "$ip" "$P_PORT" || continue
-    FB_C_NAME=$P_NAME; FB_C_HOST=$P_HOST; FB_C_IP=$ip; FB_C_PORT=$P_PORT; FB_C_URL=$P_URL
-    return 0
-  done < <(_proxies_lines)
+    echo "$i $ip"; return 0
+  done
   return 1
 }
-_fb_disengage() { # reason
+# Pick a proxy per the settings: auto = the first one in file order that accepts a TCP connection; fixed name = only that one. Result goes into FB_C_*
+fb_select() {
+  local f="$RUN_DIR/fallback-pick" i="" ip=""; local -a FB_LINES=()
+  FB_C_NAME=""; FB_C_HOST=""; FB_C_IP=""; FB_C_PORT=""; FB_C_URL=""
+  mapfile -t FB_LINES < <(_proxies_lines)
+  if sup_run _fb_pick > "$f"; then read -r i ip < "$f"; fi
+  rm -f "$f"; [ -n "$i" ] && proxy_parse "${FB_LINES[$i]}" || return 1
+  FB_C_NAME=$P_NAME; FB_C_HOST=$P_HOST; FB_C_IP=$ip; FB_C_PORT=$P_PORT; FB_C_URL=$P_URL
+}
+_fb_disengage() { # why it ends
   _fb_redirect del
   if [ "$FB_ACTIVE" = 1 ]; then
     local d=$(( $(now_s) - FB_SINCE ))
-    ev "SUP fallback off reason=$1 proxy=${FB_NAME// /_} dur=$d dur_h=$(fmt_dur $d)"
+    ev "SUP fallback off reason=$FB_WHY cause=$1 proxy=${FB_NAME// /_} dur=$d dur_h=$(fmt_dur $d)"
     sup_log "Fallback proxy disengaged (${1}, used for $(fmt_dur $d))"
   fi
   FB_ACTIVE=0; FB_NAME=""; FB_ADDR=""; rm -f "$FB_STATE_FILE"
   return 0
 }
+# Line 1: start time, IP:port, display name. Line 2: reason, egress = logged in without internet access, down = VPN down. Line 3, confirm: the VPN is back, switching back once it proves stable
+fb_state_write() {
+  ( umask 077; { printf '%s %s %s\n%s\n' "$FB_SINCE" "$FB_ADDR" "$FB_NAME" "$FB_WHY"; [ "$FB_OK" = 0 ] || echo confirm; } > "$FB_STATE_FILE.tmp" ) && mv -f "$FB_STATE_FILE.tmp" "$FB_STATE_FILE"
+}
 fb_engage() {
   local -a NSX=("$IP_CMD" netns exec "$NETNS_NAME")
-  local key
+  local key was=$FB_ACTIVE old=$FB_NAME
   if ! fb_select; then
+    [ "$SUP_STOP" = 0 ] || return 1
     if [ "$FB_FAIL_NOTED" = 0 ]; then
-      ev "SUP fallback unavailable want=${CFG[FALLBACK_PROXY]:-auto}"
+      ev "SUP fallback unavailable want=${CFG[FALLBACK_PROXY]:-auto} reason=$(fb_reason)"
       sup_log "No fallback proxy is reachable: the proxy is unavailable until the VPN recovers (it will not switch to the VPS egress)"; FB_FAIL_NOTED=1
     fi
     [ "$FB_ACTIVE" = 1 ] && _fb_disengage proxy-unreachable
@@ -2150,33 +2171,86 @@ fb_engage() {
       || { ev "SUP fallback config-failed proxy=${FB_C_NAME// /_}"; sup_log "Fallback proxy [${FB_C_NAME}]: gost failed to generate the config"; return 1; }
     "${NSX[@]}" gost -C "$FB_YAML" >/dev/null 2>&1 &
     FB_GOST_PID=$!; echo "$FB_GOST_PID" > "$FB_GOST_PID_FILE"
-    sleep 1; rm -f "$FB_YAML"
+    sleep 1 & wait $! 2>/dev/null; rm -f "$FB_YAML"
     kill -0 "$FB_GOST_PID" 2>/dev/null || { ev "SUP fallback gost-failed proxy=${FB_C_NAME// /_}"; FB_GOST_PID=""; FB_KEY=""; return 1; }
     FB_KEY=$key
   fi
   [ "$FB_C_IP" = "$VETH_HOST_IP" ] || "$IP_CMD" -n "$NETNS_NAME" route replace "${FB_C_IP}/32" via "$VETH_HOST_IP" dev "$VETH_NS" 2>/dev/null
   "${NSX[@]}" iptables -w -C OUTPUT -d "$FB_C_IP" -p tcp --dport "$FB_C_PORT" -j ACCEPT 2>/dev/null \
     || "${NSX[@]}" iptables -w -I OUTPUT 1 -d "$FB_C_IP" -p tcp --dport "$FB_C_PORT" -j ACCEPT
-  _fb_redirect add || { ev "SUP fallback redirect-failed"; return 1; }
-  if [ "$FB_ACTIVE" = 0 ] || [ "$FB_NAME" != "$FB_C_NAME" ]; then
-    [ "$FB_ACTIVE" = 0 ] && FB_SINCE=$(now_s)
-    ev "SUP fallback on proxy=${FB_C_NAME// /_} addr=${FB_C_IP}:${FB_C_PORT}"
-    sup_log "VPN unavailable: new connections now go through fallback proxy [${FB_C_NAME}] (${FB_C_IP}:${FB_C_PORT})"
+  if [ $was = 0 ]; then FB_SINCE=$(now_s); FB_OK=0; FB_FAILS=0; FB_WHY=$(fb_reason); fi
+  FB_NAME=$FB_C_NAME; FB_ADDR="${FB_C_IP}:${FB_C_PORT}"
+  fb_state_write   # write first, then redirect: no file guarantees that the public port is not redirected yet
+  _fb_redirect add || { ev "SUP fallback redirect-failed"; [ $was = 1 ] || rm -f "$FB_STATE_FILE"; return 1; }
+  if [ $was = 0 ] || [ "$old" != "$FB_NAME" ]; then
+    ev "SUP fallback on proxy=${FB_NAME// /_} addr=$FB_ADDR reason=$FB_WHY"
+    if [ "$FB_WHY" = egress ]; then sup_log "The VPN has no internet access: new connections now go through fallback proxy [${FB_NAME}] ($FB_ADDR)"
+    else sup_log "VPN unavailable: new connections now go through fallback proxy [${FB_NAME}] ($FB_ADDR)"; fi
   fi
-  FB_ACTIVE=1; FB_NAME=$FB_C_NAME; FB_ADDR="${FB_C_IP}:${FB_C_PORT}"
-  printf '%s %s %s\n' "$FB_SINCE" "$FB_ADDR" "$FB_NAME" > "$FB_STATE_FILE"
+  FB_ACTIVE=1
   return 0
 }
 # While the VPN is down, check every 10 seconds: if not falling back yet, try to; if the proxy in use went down, reselect
 fb_tick() {
   [ "$FB_MODE" = 1 ] && [ "$EVER_UP" = 1 ] || return 0
+  if [ "$FB_ACTIVE" = 1 ] && [ "$FB_WHY" != egress ] && [ -e "$EGRESS_BAD" ]; then fb_to_egress; fi
   local now; now=$(now_s); [ "$now" -ge "$FB_NEXT" ] || return 0
   FB_NEXT=$((now + 10))
-  if [ "$FB_ACTIVE" = 1 ] && kill -0 "${FB_GOST_PID:-0}" 2>/dev/null && _tcp_probe "${FB_ADDR%:*}" "${FB_ADDR##*:}"; then return 0; fi
-  [ "$FB_ACTIVE" = 1 ] && ev "SUP fallback check-failed proxy=${FB_NAME// /_} → reselect"
+  if [ "$FB_ACTIVE" = 1 ] && kill -0 "${FB_GOST_PID:-0}" 2>/dev/null && sup_run _tcp_probe "${FB_ADDR%:*}" "${FB_ADDR##*:}"; then return 0; fi
+  [ "$SUP_STOP" = 0 ] || return 0
+  [ "$FB_ACTIVE" = 1 ] && ev "SUP fallback check-failed proxy=${FB_NAME// /_} reason=$FB_WHY → reselect"
   fb_engage || true
   return 0
 }
+
+# The fallback proxy also needs care while logged in. There are two reasons for it:
+#   down    the VPN dropped. After login, test the VPN itself every 5 seconds: 1 success switches back; 3 failures in a row mean it logs in without internet access, so treat it as egress
+#   egress  no internet access ($EGRESS_BAD exists). Test every 30 seconds and switch back only after 2 successes in a row: this often comes and goes
+# When the egress check does not look at the internet (extra URL only, some subnets only, off) this cannot be judged, so switch back whenever logged in.
+# Only this code decides to switch back; it removes $EGRESS_BAD once the recovery is confirmed
+FB_WHY=""; FB_OK=0; FB_FAILS=0; FB_PROBE=""; FB_PROBE_AT=0; FB_DEF=0
+fb_reason() { if [ -e "$EGRESS_BAD" ]; then echo egress; else echo down; fi; }
+fb_to_egress() {
+  ev "SUP fallback reason-changed proxy=${FB_NAME// /_} from=$FB_WHY reason=egress"
+  FB_WHY=egress; FB_OK=0; _fb_probe_kill; FB_PROBE_AT=$(( $(now_s) + 30 )); fb_state_write
+}
+_fb_probe_start() { set -m; vprobe public "${CFG[SOCKS_PORT]}" "${CFG[SOCKS_USER]}" "${CFG[SOCKS_PASS]}" 5 </dev/null >/dev/null 2>&1 & FB_PROBE=$!; set +m; }
+_fb_probe_kill() { [ -n "$FB_PROBE" ] || return 0; kill -KILL -- "-$FB_PROBE" 2>/dev/null; wait "$FB_PROBE" 2>/dev/null; FB_PROBE=""; }
+# Does the egress check look at the internet right now? Uses the live setting; whether the default route uses the tunnel was noted at login, because routes vanish first during a logout and that is not a change of mode
+_fb_public() { [ "$(CFG[EGRESS_CHECK]=${LIVE[EGRESS_CHECK]:-auto}; egress_kind netns "$FB_DEF")" = public ]; }
+fb_probed() { # $1=0: it works
+  if [ "$1" != 0 ]; then
+    if [ "$FB_OK" != 0 ]; then FB_OK=0; [ "$FB_ACTIVE" = 0 ] || fb_state_write; fi
+    [ "$FB_WHY" = down ] && [ "$FB_ACTIVE" = 1 ] && [ "$PLANNED_SENT" = 0 ] && [ ! -e "$RESTART_REQ" ] || return 0
+    FB_FAILS=$((FB_FAILS+1)); [ $FB_FAILS -ge 3 ] || return 0
+    egress_bad_write supervisor; fb_to_egress; return 0
+  fi
+  FB_OK=$((FB_OK+1)); FB_FAILS=0
+  if [ -e "$EGRESS_BAD" ]; then
+    if [ $FB_OK -lt 2 ]; then [ "$FB_ACTIVE" = 0 ] || fb_state_write; return 0; fi
+    rm -f "$EGRESS_BAD"; ev "SUP egress-ok"
+  fi
+  _fb_disengage vpn-up
+}
+fb_up_tick() {
+  [ "$FB_MODE" = 1 ] || return 0
+  local now rc
+  if [ "$FB_ACTIVE" = 0 ] && [ ! -e "$EGRESS_BAD" ]; then _fb_probe_kill; return 0; fi
+  [ "$(cfg_stamp)" = "$LIVE_AT" ] || live_reload
+  if ! _fb_public; then _fb_probe_kill; rm -f "$EGRESS_BAD"; _fb_disengage check-not-public; return 0; fi
+  fb_tick; [ "$SUP_STOP" = 0 ] || return 0
+  if [ -n "$FB_PROBE" ]; then
+    kill -0 "$FB_PROBE" 2>/dev/null && return 0
+    wait "$FB_PROBE" 2>/dev/null; rc=$?; FB_PROBE=""; fb_probed $rc
+    [ "$FB_ACTIVE" = 1 ] || [ -e "$EGRESS_BAD" ] || return 0
+  fi
+  now=$(now_s); [ "$now" -ge "$FB_PROBE_AT" ] || return 0
+  FB_PROBE_AT=$((now + 5)); [ ! -e "$EGRESS_BAD" ] || FB_PROBE_AT=$((now + 30))
+  _fb_probe_start
+}
+# After login: start counting afresh and test at once; if the fault is still there (also after a supervisor crash and restart), engage at once
+fb_on_up() { FB_DEF=0; if _tun_default netns; then FB_DEF=1; fi; FB_OK=0; FB_FAILS=0; FB_PROBE_AT=0; [ "$FB_ACTIVE" = 1 ] || FB_NEXT=0; fb_up_tick; }
+fb_on_exit() { _fb_probe_kill; if [ "$FB_OK" != 0 ]; then FB_OK=0; [ "$FB_ACTIVE" = 0 ] || fb_state_write; fi; }
 
 # Restore the network baseline before reconnecting. When openconnect is kill -9'd / crashes, the vpnc-script disconnect never runs:
 # the netns default route still points at the vanished tun and resolv.conf still holds the VPN's DNS, so the next connection cannot even resolve the gateway name
@@ -2273,10 +2347,10 @@ sup_on_up() {
       sup_start_proxy || { ev "SUP proxy-failed"; SUP_STOP=1; PAUSED_REASON="failed:proxy"; return 1; }
     fi
   fi
-  [ "$FB_MODE" = 1 ] && _fb_disengage vpn-up
   set_phase up
   ev "SUP up session=$SESSION_N took=${took}s pid=$OC_PID"
   sup_log "Tunnel is up (connection #$SESSION_N, took ${took}s)"
+  if [ "$FB_MODE" = 1 ]; then fb_on_up; fi
   return 0
 }
 
@@ -2341,7 +2415,8 @@ _supervise() {
         [ $up = 0 ] && { fb_tick; sup_fwd_tick; }
         interval=1
       else
-        sup_check_children; sup_planned_check; interval=3; [ "$PLANNED_SENT" -gt 0 ] && interval=1
+        sup_check_children; sup_planned_check; fb_up_tick; interval=3
+        if [ "$PLANNED_SENT" -gt 0 ] || [ -n "$FB_PROBE" ] || { [ "$FB_ACTIVE" = 1 ] && [ "$FB_WHY" = down ]; }; then interval=1; fi
       fi
       sleep "$interval" & wait $! 2>/dev/null
     done
@@ -2352,7 +2427,7 @@ _supervise() {
     set_phase reconnecting   # reflect the disconnect immediately; do not keep showing up during the seconds spent classifying the cause
     rm -f "$PID_FILE"
     hostnet_recover          # Default mode: restore the network as soon as openconnect exits, without waiting for the next reconnect
-    [ "$FB_MODE" = 1 ] && { FB_NEXT=0; fb_tick; }   # fall back immediately, without waiting for exit classification and backoff
+    [ "$FB_MODE" = 1 ] && { fb_on_exit; FB_NEXT=0; fb_tick; }   # fall back immediately, without waiting for exit classification and backoff
     sleep 1   # let the log pipe finish writing openconnect's last lines before classifying the exit reason
     # Paced soft reconnects from the watch service (request file starts with "pace") already get further and further apart, so they do not count towards the hourly limit
     paced=0; [ "$(head -c 5 "$RESTART_REQ" 2>/dev/null)" = "pace " ] && paced=1
@@ -2394,7 +2469,7 @@ _supervise() {
   done
 
   # --- Stop: let openconnect log out first, then tear down proxy and network ---
-  set_phase stopping
+  set_phase stopping; _fb_probe_kill
   if [ -n "$OC_PID" ] && kill -0 "$OC_PID" 2>/dev/null; then
     sup_log "Logging out openconnect..."; kill -TERM "$OC_PID" 2>/dev/null; _wait_pid_gone "$OC_PID"
   fi
@@ -3109,8 +3184,10 @@ _watch_loop() {
   status="INIT"; since=$(now_s); last_hb=$since; hs=$since
   outage_load || true
   FORCE_EGRESS=1
+  local cs cfg_at; cfg_at=$(cfg_stamp)
   while :; do
     t0=$(now_s)
+    cs=$(cfg_stamp); [ "$cs" = "$cfg_at" ] || { watch_reload_cfg; cfg_at=$cs; }   # settings changed: re-read right away, so a new egress check applies to this very sample
     sample
     FORCE_EGRESS=0
     now=$S_E

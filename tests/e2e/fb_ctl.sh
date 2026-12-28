@@ -1,3 +1,5 @@
+#!/bin/bash
+# shellcheck disable=SC2034  # 变量由产品代码里的 fb_engage 使用
 # 在客户端容器里运行，用产品代码里的函数造场景、取结果。$1=动作
 . /opt/ocm/lib.sh; set +e; settings_load; read_state
 case "$1" in
