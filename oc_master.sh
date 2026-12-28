@@ -113,8 +113,10 @@ redact() {
 }
 # 进程参数打码（快照、附加参数的显示用）：URL 里的 用户:密码@，以及 openconnect 直接带凭据的参数
 _redact_args() {
-  sed -E 's#://[^/[:space:]]*@#://<redacted>@#g; s/(--(token-secret|cookie|passwd|password|key-password|form-entry|proxy-user))([= ]+)[^[:space:]]+/\1\3<redacted>/g'
+  sed -E 's#://[^/[:space:]]*@#://<redacted>@#g; s#(://[^[:space:]?]*\?)[^[:space:]]+#\1<redacted>#g; s/(--(token-secret|cookie|passwd|password|key-password|form-entry|proxy-user))([= ]+)[^[:space:]]+/\1\3<redacted>/g'
 }
+# 「额外探测 URL」的显示用：? 之后可能是令牌，一律遮住
+_redact_url() { sed -E 's/\?.+/?<redacted>/' | _redact_args; }
 # 配置变更事件：带凭据的键只记「已修改」，其余记旧值和新值。$1=键 $2=旧值 $3=新值
 _cfg_ev() {
   case "$1" in
@@ -378,13 +380,13 @@ _pub_ip() {
   done
   return 1
 }
-# 经 SOCKS5 执行 curl：代理地址和密码从标准输入（-K -）给，不进进程参数。$1=地址:端口（空=直连）$2=用户 $3=密码，其余原样给 curl
+# 执行 curl。目标地址、代理地址和密码都从标准输入（-K -）给，不进进程参数。$1=代理 地址:端口（空=直连）$2=用户 $3=密码，中间是 curl 选项，最后一个是目标地址
 _curl_socks() {
-  local at="$1" u="$2" p="$3"; shift 3
-  [ -n "$at" ] || { "$CURL_CMD" "$@"; return; }
+  local at="$1" u="$2" p="$3" url="${*: -1}"; set -- "${@:4:$#-4}"
   # curl 会对代理 URL 里的用户名密码做一次解码，所以先编码
   if [ -n "$u" ]; then u="$(_pct_enc "$u"):$(_pct_enc "$p")@"; fi
-  printf 'proxy = "socks5h://%s%s"\n' "$u" "$at" | "$CURL_CMD" -K - "$@"
+  url=${url//\\/\\\\}; url=${url//\"/\\\"}
+  { [ -z "$at" ] || printf 'proxy = "socks5h://%s%s"\n' "$u" "$at"; printf 'url = "%s"\n' "$url"; } | "$CURL_CMD" -K - "$@"
 }
 
 # 判断 netns 模式的 VPN 是否真的可用——判据是"netns 内的实际出口 ≠ 本机出口"，
@@ -924,7 +926,8 @@ cfg_label() {
   case "$k" in
     SOCKS_AUTH) if [ -n "${CFG[SOCKS_USER]:-}" ]; then echo "${CFG[SOCKS_USER]}:****"; else echo "无"; fi; return;;
     ACCOUNT) echo "${v}) $(account_field "$v" 1 2>/dev/null || echo '?')"; return;;
-    OC_EXTRA|EXTRA_PROBE_URL) printf '%s\n' "${v:-（空）}" | _redact_args; return;;
+    OC_EXTRA) printf '%s\n' "${v:-（空）}" | _redact_args; return;;
+    EXTRA_PROBE_URL) printf '%s\n' "${v:-（空）}" | _redact_url; return;;
     EGRESS_CHECK) if [ "$v" = extra ] && [ -z "${CFG[EXTRA_PROBE_URL]:-}" ]; then echo "只看附加探测地址（还没填「额外探测 URL」，等于不检查）"; return; fi;;
     FALLBACK_PROXY) if [ -z "$v" ] || [ "$v" = auto ]; then echo "自动（按顺序选第一个能连上的）"; else echo "固定：$v"; fi; return;;
     SESSION_RESTART) local _s; _s=$(_dur_to_s "$v" 2>/dev/null) || _s=""
@@ -3599,7 +3602,7 @@ cmd_config() {
     list)
       for k in "${SET_KEYS[@]}"; do
         [ "$k" = SOCKS_AUTH ] && { printf '%-18s = %s\n' "SOCKS_USER" "${CFG[SOCKS_USER]}"; printf '%-18s = %s\n' "SOCKS_PASS" "$( [ -n "${CFG[SOCKS_PASS]}" ] && echo '****')"; continue; }
-        printf '%-18s = %-24s # %s：%s\n' "$k" "$(if [ "$k" = OC_EXTRA ] || [ "$k" = EXTRA_PROBE_URL ]; then printf '%s' "${CFG[$k]}" | _redact_args; else printf '%s' "${CFG[$k]}"; fi)" "${SET_TITLE[$k]}" "$(cfg_label "$k")"
+        printf '%-18s = %-24s # %s：%s\n' "$k" "$(case "$k" in OC_EXTRA) printf '%s' "${CFG[$k]}" | _redact_args ;; EXTRA_PROBE_URL) printf '%s' "${CFG[$k]}" | _redact_url ;; *) printf '%s' "${CFG[$k]}" ;; esac)" "${SET_TITLE[$k]}" "$(cfg_label "$k")"
         [ "${2:-}" = -v ] && _set_help "$k" | sed 's/^/      /'
       done; return 0 ;;
     get) [ -n "${2:-}" ] && _is_cfg_key "$2" || { log_err "未知设置项：${2:-}"; return 2; }; printf '%s\n' "${CFG[$2]}" ;;

@@ -113,8 +113,10 @@ redact() {
 }
 # Mask process arguments (snapshots, display of extra args): user:pass@ in URLs, and openconnect options that carry credentials
 _redact_args() {
-  sed -E 's#://[^/[:space:]]*@#://<redacted>@#g; s/(--(token-secret|cookie|passwd|password|key-password|form-entry|proxy-user))([= ]+)[^[:space:]]+/\1\3<redacted>/g'
+  sed -E 's#://[^/[:space:]]*@#://<redacted>@#g; s#(://[^[:space:]?]*\?)[^[:space:]]+#\1<redacted>#g; s/(--(token-secret|cookie|passwd|password|key-password|form-entry|proxy-user))([= ]+)[^[:space:]]+/\1\3<redacted>/g'
 }
+# For showing the extra probe URL: whatever follows ? may be a token, so it is always masked
+_redact_url() { sed -E 's/\?.+/?<redacted>/' | _redact_args; }
 # Config-change event: keys that may carry credentials only say "changed", others log old and new values. $1=key $2=old $3=new
 _cfg_ev() {
   case "$1" in
@@ -378,13 +380,13 @@ _pub_ip() {
   done
   return 1
 }
-# Run curl through SOCKS5: proxy address and password go in via stdin (-K -), never as process arguments. $1=address:port (empty = direct) $2=user $3=password, the rest is passed to curl
+# Run curl. Target URL, proxy address and password all go in via stdin (-K -), never as process arguments. $1=proxy address:port (empty = direct) $2=user $3=password, then curl options, the target URL last
 _curl_socks() {
-  local at="$1" u="$2" p="$3"; shift 3
-  [ -n "$at" ] || { "$CURL_CMD" "$@"; return; }
+  local at="$1" u="$2" p="$3" url="${*: -1}"; set -- "${@:4:$#-4}"
   # curl decodes the credentials in a proxy URL once, so encode them first
   if [ -n "$u" ]; then u="$(_pct_enc "$u"):$(_pct_enc "$p")@"; fi
-  printf 'proxy = "socks5h://%s%s"\n' "$u" "$at" | "$CURL_CMD" -K - "$@"
+  url=${url//\\/\\\\}; url=${url//\"/\\\"}
+  { [ -z "$at" ] || printf 'proxy = "socks5h://%s%s"\n' "$u" "$at"; printf 'url = "%s"\n' "$url"; } | "$CURL_CMD" -K - "$@"
 }
 
 # Decide whether the netns-mode VPN actually works - the criterion is "the real egress inside netns != the host's egress",
@@ -924,7 +926,8 @@ cfg_label() {
   case "$k" in
     SOCKS_AUTH) if [ -n "${CFG[SOCKS_USER]:-}" ]; then echo "${CFG[SOCKS_USER]}:****"; else echo "none"; fi; return;;
     ACCOUNT) echo "${v}) $(account_field "$v" 1 2>/dev/null || echo '?')"; return;;
-    OC_EXTRA|EXTRA_PROBE_URL) printf '%s\n' "${v:-(empty)}" | _redact_args; return;;
+    OC_EXTRA) printf '%s\n' "${v:-(empty)}" | _redact_args; return;;
+    EXTRA_PROBE_URL) printf '%s\n' "${v:-(empty)}" | _redact_url; return;;
     EGRESS_CHECK) if [ "$v" = extra ] && [ -z "${CFG[EXTRA_PROBE_URL]:-}" ]; then echo "Extra probe URL only ([Extra probe URL] is empty, so nothing is checked)"; return; fi;;
     FALLBACK_PROXY) if [ -z "$v" ] || [ "$v" = auto ]; then echo "Auto (first reachable one in list order)"; else echo "Fixed: $v"; fi; return;;
     SESSION_RESTART) local _s; _s=$(_dur_to_s "$v" 2>/dev/null) || _s=""
@@ -3599,7 +3602,7 @@ cmd_config() {
     list)
       for k in "${SET_KEYS[@]}"; do
         [ "$k" = SOCKS_AUTH ] && { printf '%-18s = %s\n' "SOCKS_USER" "${CFG[SOCKS_USER]}"; printf '%-18s = %s\n' "SOCKS_PASS" "$( [ -n "${CFG[SOCKS_PASS]}" ] && echo '****')"; continue; }
-        printf '%-18s = %-24s # %s: %s\n' "$k" "$(if [ "$k" = OC_EXTRA ] || [ "$k" = EXTRA_PROBE_URL ]; then printf '%s' "${CFG[$k]}" | _redact_args; else printf '%s' "${CFG[$k]}"; fi)" "${SET_TITLE[$k]}" "$(cfg_label "$k")"
+        printf '%-18s = %-24s # %s: %s\n' "$k" "$(case "$k" in OC_EXTRA) printf '%s' "${CFG[$k]}" | _redact_args ;; EXTRA_PROBE_URL) printf '%s' "${CFG[$k]}" | _redact_url ;; *) printf '%s' "${CFG[$k]}" ;; esac)" "${SET_TITLE[$k]}" "$(cfg_label "$k")"
         [ "${2:-}" = -v ] && _set_help "$k" | sed 's/^/      /'
       done; return 0 ;;
     get) [ -n "${2:-}" ] && _is_cfg_key "$2" || { log_err "Unknown setting: ${2:-}"; return 2; }; printf '%s\n' "${CFG[$2]}" ;;
