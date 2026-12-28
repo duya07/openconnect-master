@@ -143,7 +143,7 @@ ssh -N -L 8585:127.0.0.1:8585 root@你的VPS
 | 连接 | 数据通道 `DATA_CHANNEL` | `dtls` / `tls` | `dtls`：约 1 分钟后数据改走 UDP，快但丢包网络更不稳；`tls`：全程 TLS/TCP（`--no-dtls`），丢包网络里通常更稳 |
 | 连接 | 断网续连时长 `RECONNECT_TIMEOUT` | 60 / 300 / 900 秒 | 网络闪断时 openconnect 自己续连多久；对服务器主动终止无效 |
 | 连接 | 隧道 MTU `MTU` | `auto` / 1400 / 1300 / … | 大文件或个别站点卡住时调小 |
-| 连接 | 附加参数 `OC_EXTRA` | 自由文本 | 原样追加给 openconnect，例如 `--useragent=…` |
+| 连接 | 附加参数 `OC_EXTRA` | 自由文本 | 原样追加给 openconnect，例如 `--useragent=…`。带密钥的参数（如 `--token-secret`）会出现在进程参数里，请写进 600 权限的文件（每行一个，不带开头的 `--`，如 `token-secret=base32:密钥`），再填 `--config=文件路径` |
 | 代理 | SOCKS5 端口 `SOCKS_PORT` | 数字 | netns / ocproxy 模式 |
 | 代理 | 监听范围 `LISTEN` | `127.0.0.1` / `0.0.0.0` | 对外开放时务必设置认证 |
 | 代理 | SOCKS5 认证 `SOCKS_USER`/`SOCKS_PASS` | — | 仅 netns 模式 |
@@ -408,7 +408,7 @@ ip netns exec ocm_vpn_space ss -lntp            # gost 在 netns 内监听
 - 🔧 **修复**：定时任务的 cron 表达式写错时，菜单会直接退出且不说原因。现在显示 crontab 给出的原因，留在菜单里，原有任务不变
 - 🔧 **修复**：启动前先按 `t`「只改本次」再按 `s` 改设置时，本次的临时值会被一起存进设置文件；命令行选项（如 `-P`）同样。现在 `s` 只保存你在 `s` 里改的项
 - 🔒 **安全**：自动安装 gost 不再下载并执行远程脚本。固定从 GitHub release 下载 v3.2.6 的包，内置 sha256，对得上才安装；已装的 gost 不动。支持 amd64、arm64、armv7、386，其它架构给出手动安装提示
-- 🔒 **安全**：SOCKS5 密码不再出现在进程参数、现场快照和事件日志里：gost v3 改用权限 600 的临时配置文件启动（启动后即删除），备用代理的密码同样不进进程参数，自测用的 curl 从标准输入取密码和目标地址，「额外探测 URL」显示时遮住 `?` 之后的内容（`ocm config get` 仍原样输出），快照会给进程参数里的凭据打码，`SOCKS_USER` / `SOCKS_PASS` / `OC_EXTRA` / `EXTRA_PROBE_URL` 的修改只记「已修改」。旧版 gost v2 仍只能走命令行，会提示升级
+- 🔒 **安全**：SOCKS5 密码不再出现在进程参数、现场快照和事件日志里：gost v3 改用权限 600 的临时配置文件启动（启动后即删除），备用代理的密码同样不进进程参数，自测用的 curl 从标准输入取密码和目标地址，「额外探测 URL」显示时遮住 `?` 之后的内容（`ocm config get` 仍原样输出），快照会给进程参数里的凭据打码（含 openconnect 的 `-p` / `-C` / `-F`），`SOCKS_USER` / `SOCKS_PASS` / `OC_EXTRA` / `EXTRA_PROBE_URL` 的修改只记「已修改」。旧版 gost v2 仍只能走命令行，会提示升级
 - 🔧 **修复**：SOCKS5 密码含 `#`、`%` 等字符时代理起不来，或实际生效的密码和填的不一样。现在填什么就是什么（包括断线时的备用代理）
 - 🔧 **修复**：宿主防火墙的转发策略是 DROP 时（装了 Docker 或 ufw 的机器常见），Netns 模式一直连不上。现在只给自己的虚拟网卡加两条带 `ocm-netns` 注释的放行规则，停止时删净
 - 🔧 **修复**：本机 DNS 是回环地址（Ubuntu 默认的 `127.0.0.53`）且断线保护关闭时，Netns 模式解析不了网关、永远连不上。现在改用 systemd-resolved 记录的真实上游

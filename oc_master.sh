@@ -109,11 +109,14 @@ fmt_dur() { # 秒 → 1d02h03m / 1h02m03s / 2m03s / 5s
 }
 # 脱敏：密码/口令/cookie/会话令牌一律替换（openconnect 的 HTTP 交互里可能出现 DSID 等）
 redact() {
-  sed -E 's/((pass(word|wd)?|cookie|DSID|DSFirstAccess|DSLastAccess|DSSignInURL|token|secret|authorization|SOCKS_PASS)[[:space:]]*[:=][[:space:]]*)[^[:space:];&]+/\1<redacted>/Ig'
+  sed -E 's/((proxy-)?authorization[[:space:]]*[:=][[:space:]]*).*/\1<redacted>/I; s/((pass(word|wd)?|cookie|DSID|DSFirstAccess|DSLastAccess|DSSignInURL|token|secret|authorization|SOCKS_PASS)[[:space:]]*[:=][[:space:]]*)[^[:space:];&]+/\1<redacted>/Ig'
 }
-# 进程参数打码（快照、附加参数的显示用）：URL 里的 用户:密码@，以及 openconnect 直接带凭据的参数
+# 进程参数打码：URL 里的 用户:密码@ 和 ? 之后，以及 openconnect 直接带凭据的参数。
+# $1=oc：整段都是 openconnect 的参数（附加参数的显示用）；否则（快照）-p / -C / -F 只在 openconnect 的命令行里遮，别的命令的 -p 不动
 _redact_args() {
-  sed -E 's#://[^/[:space:]]*@#://<redacted>@#g; s#(://[^[:space:]?]*\?)[^[:space:]]+#\1<redacted>#g; s/(--(token-secret|cookie|passwd|password|key-password|form-entry|proxy-user))([= ]+)[^[:space:]]+/\1\3<redacted>/g'
+  local at='\#(^|[[:space:]/])openconnect[[:space:]]|--oc-args#'; [ "${1:-}" != oc ] || at=""
+  sed -E 's#://[^/[:space:]]*@#://<redacted>@#g; s#(://[^[:space:]?]*\?)[^[:space:]]+#\1<redacted>#g; s/(--(token-secret|cookie|passwd|password|key-password|mca-key-password|form-entry|proxy-user))([= ]+)[^[:space:]]+/\1\3<redacted>/g
+    '"$at"'s/((^|[[:space:]])-[bdDhlqSvV]*[pCF][[:space:]]*)[^[:space:]]+/\1<redacted>/g'
 }
 # 「额外探测 URL」的显示用：? 之后可能是令牌，一律遮住
 _redact_url() { sed -E 's/\?.+/?<redacted>/' | _redact_args; }
@@ -800,7 +803,9 @@ tls ：所有流量都走 TLS/TCP 隧道（--no-dtls）。稍多一点开销，�
 注意：服务器主动结束会话（例如会话到期）时 openconnect 会直接退出，这个值管不到，由下面的「自动重连」负责。";;
     MTU) echo "隧道最大包长。auto 由 openconnect 与服务器协商；网页能开但大文件/某些站点卡住时可试 1400 或 1300。";;
     OC_EXTRA) echo "原样追加给 openconnect 的参数（空格分隔），例如 --useragent=xxx 或 --os=win。
-留空即不加。高级选项：填错会导致连接失败。";;
+留空即不加。高级选项：填错会导致连接失败。
+带密钥的参数（如 --token-secret）不要直接填，否则会出现在进程参数里：写进一个 600 权限的文件，
+再填 --config=文件路径。文件里每行一个参数，不带开头的 --，例如 token-secret=base32:密钥";;
     SOCKS_PORT) echo "SOCKS5 代理监听端口（netns / ocproxy 模式）。必须未被占用。";;
     LISTEN) echo "127.0.0.1：只有本机能连；从自己电脑使用时走 SSH 隧道：ssh -L 端口:127.0.0.1:端口 你的VPS。
 0.0.0.0  ：任何人都能连到这个端口——务必同时开启 SOCKS5 认证，并用防火墙限制来源。
@@ -926,7 +931,7 @@ cfg_label() {
   case "$k" in
     SOCKS_AUTH) if [ -n "${CFG[SOCKS_USER]:-}" ]; then echo "${CFG[SOCKS_USER]}:****"; else echo "无"; fi; return;;
     ACCOUNT) echo "${v}) $(account_field "$v" 1 2>/dev/null || echo '?')"; return;;
-    OC_EXTRA) printf '%s\n' "${v:-（空）}" | _redact_args; return;;
+    OC_EXTRA) printf '%s\n' "${v:-（空）}" | _redact_args oc; return;;
     EXTRA_PROBE_URL) printf '%s\n' "${v:-（空）}" | _redact_url; return;;
     EGRESS_CHECK) if [ "$v" = extra ] && [ -z "${CFG[EXTRA_PROBE_URL]:-}" ]; then echo "只看附加探测地址（还没填「额外探测 URL」，等于不检查）"; return; fi;;
     FALLBACK_PROXY) if [ -z "$v" ] || [ "$v" = auto ]; then echo "自动（按顺序选第一个能连上的）"; else echo "固定：$v"; fi; return;;
@@ -3602,7 +3607,7 @@ cmd_config() {
     list)
       for k in "${SET_KEYS[@]}"; do
         [ "$k" = SOCKS_AUTH ] && { printf '%-18s = %s\n' "SOCKS_USER" "${CFG[SOCKS_USER]}"; printf '%-18s = %s\n' "SOCKS_PASS" "$( [ -n "${CFG[SOCKS_PASS]}" ] && echo '****')"; continue; }
-        printf '%-18s = %-24s # %s：%s\n' "$k" "$(case "$k" in OC_EXTRA) printf '%s' "${CFG[$k]}" | _redact_args ;; EXTRA_PROBE_URL) printf '%s' "${CFG[$k]}" | _redact_url ;; *) printf '%s' "${CFG[$k]}" ;; esac)" "${SET_TITLE[$k]}" "$(cfg_label "$k")"
+        printf '%-18s = %-24s # %s：%s\n' "$k" "$(case "$k" in OC_EXTRA) printf '%s' "${CFG[$k]}" | _redact_args oc ;; EXTRA_PROBE_URL) printf '%s' "${CFG[$k]}" | _redact_url ;; *) printf '%s' "${CFG[$k]}" ;; esac)" "${SET_TITLE[$k]}" "$(cfg_label "$k")"
         [ "${2:-}" = -v ] && _set_help "$k" | sed 's/^/      /'
       done; return 0 ;;
     get) [ -n "${2:-}" ] && _is_cfg_key "$2" || { log_err "未知设置项：${2:-}"; return 2; }; printf '%s\n' "${CFG[$2]}" ;;

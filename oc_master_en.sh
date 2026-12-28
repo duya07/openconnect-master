@@ -109,11 +109,14 @@ fmt_dur() { # seconds -> 1d02h03m / 1h02m03s / 2m03s / 5s
 }
 # Redaction: passwords/passphrases/cookies/session tokens are always replaced (openconnect HTTP exchanges may contain DSID etc.)
 redact() {
-  sed -E 's/((pass(word|wd)?|cookie|DSID|DSFirstAccess|DSLastAccess|DSSignInURL|token|secret|authorization|SOCKS_PASS)[[:space:]]*[:=][[:space:]]*)[^[:space:];&]+/\1<redacted>/Ig'
+  sed -E 's/((proxy-)?authorization[[:space:]]*[:=][[:space:]]*).*/\1<redacted>/I; s/((pass(word|wd)?|cookie|DSID|DSFirstAccess|DSLastAccess|DSSignInURL|token|secret|authorization|SOCKS_PASS)[[:space:]]*[:=][[:space:]]*)[^[:space:];&]+/\1<redacted>/Ig'
 }
-# Mask process arguments (snapshots, display of extra args): user:pass@ in URLs, and openconnect options that carry credentials
+# Mask process arguments: user:pass@ and everything after ? in URLs, and openconnect options that carry credentials.
+# $1=oc: the whole text is openconnect arguments (display of extra args); otherwise (snapshots) -p / -C / -F are masked only on openconnect command lines, so the -p of other commands stays
 _redact_args() {
-  sed -E 's#://[^/[:space:]]*@#://<redacted>@#g; s#(://[^[:space:]?]*\?)[^[:space:]]+#\1<redacted>#g; s/(--(token-secret|cookie|passwd|password|key-password|form-entry|proxy-user))([= ]+)[^[:space:]]+/\1\3<redacted>/g'
+  local at='\#(^|[[:space:]/])openconnect[[:space:]]|--oc-args#'; [ "${1:-}" != oc ] || at=""
+  sed -E 's#://[^/[:space:]]*@#://<redacted>@#g; s#(://[^[:space:]?]*\?)[^[:space:]]+#\1<redacted>#g; s/(--(token-secret|cookie|passwd|password|key-password|mca-key-password|form-entry|proxy-user))([= ]+)[^[:space:]]+/\1\3<redacted>/g
+    '"$at"'s/((^|[[:space:]])-[bdDhlqSvV]*[pCF][[:space:]]*)[^[:space:]]+/\1<redacted>/g'
 }
 # For showing the extra probe URL: whatever follows ? may be a token, so it is always masked
 _redact_url() { sed -E 's/\?.+/?<redacted>/' | _redact_args; }
@@ -800,7 +803,9 @@ tls : all traffic goes through the TLS/TCP tunnel (--no-dtls). Slightly more ove
 Note: when the server ends the session (e.g. session expiry) openconnect exits immediately; this value does not apply, [Auto reconnect] below handles it.";;
     MTU) echo "Maximum tunnel packet size. auto lets openconnect negotiate with the server; if pages load but large files/some sites stall, try 1400 or 1300.";;
     OC_EXTRA) echo "Arguments appended verbatim to openconnect (space-separated), e.g. --useragent=xxx or --os=win.
-Leave empty for none. Advanced option: wrong values will make the connection fail.";;
+Leave empty for none. Advanced option: wrong values will make the connection fail.
+Do not enter options that carry secrets (such as --token-secret) here, they would show up in the process arguments:
+put them in a file with mode 600 and enter --config=FILE. One option per line without the leading --, e.g. token-secret=base32:SECRET";;
     SOCKS_PORT) echo "SOCKS5 proxy listen port (netns / ocproxy mode). Must not be in use.";;
     LISTEN) echo "127.0.0.1: only this host can connect; from your own computer use an SSH tunnel: ssh -L port:127.0.0.1:port your-VPS.
 0.0.0.0  : anyone can reach this port - be sure to enable SOCKS5 authentication as well and restrict sources with a firewall.
@@ -926,7 +931,7 @@ cfg_label() {
   case "$k" in
     SOCKS_AUTH) if [ -n "${CFG[SOCKS_USER]:-}" ]; then echo "${CFG[SOCKS_USER]}:****"; else echo "none"; fi; return;;
     ACCOUNT) echo "${v}) $(account_field "$v" 1 2>/dev/null || echo '?')"; return;;
-    OC_EXTRA) printf '%s\n' "${v:-(empty)}" | _redact_args; return;;
+    OC_EXTRA) printf '%s\n' "${v:-(empty)}" | _redact_args oc; return;;
     EXTRA_PROBE_URL) printf '%s\n' "${v:-(empty)}" | _redact_url; return;;
     EGRESS_CHECK) if [ "$v" = extra ] && [ -z "${CFG[EXTRA_PROBE_URL]:-}" ]; then echo "Extra probe URL only ([Extra probe URL] is empty, so nothing is checked)"; return; fi;;
     FALLBACK_PROXY) if [ -z "$v" ] || [ "$v" = auto ]; then echo "Auto (first reachable one in list order)"; else echo "Fixed: $v"; fi; return;;
@@ -3602,7 +3607,7 @@ cmd_config() {
     list)
       for k in "${SET_KEYS[@]}"; do
         [ "$k" = SOCKS_AUTH ] && { printf '%-18s = %s\n' "SOCKS_USER" "${CFG[SOCKS_USER]}"; printf '%-18s = %s\n' "SOCKS_PASS" "$( [ -n "${CFG[SOCKS_PASS]}" ] && echo '****')"; continue; }
-        printf '%-18s = %-24s # %s: %s\n' "$k" "$(case "$k" in OC_EXTRA) printf '%s' "${CFG[$k]}" | _redact_args ;; EXTRA_PROBE_URL) printf '%s' "${CFG[$k]}" | _redact_url ;; *) printf '%s' "${CFG[$k]}" ;; esac)" "${SET_TITLE[$k]}" "$(cfg_label "$k")"
+        printf '%-18s = %-24s # %s: %s\n' "$k" "$(case "$k" in OC_EXTRA) printf '%s' "${CFG[$k]}" | _redact_args oc ;; EXTRA_PROBE_URL) printf '%s' "${CFG[$k]}" | _redact_url ;; *) printf '%s' "${CFG[$k]}" ;; esac)" "${SET_TITLE[$k]}" "$(cfg_label "$k")"
         [ "${2:-}" = -v ] && _set_help "$k" | sed 's/^/      /'
       done; return 0 ;;
     get) [ -n "${2:-}" ] && _is_cfg_key "$2" || { log_err "Unknown setting: ${2:-}"; return 2; }; printf '%s\n' "${CFG[$2]}" ;;
