@@ -2027,7 +2027,8 @@ start_confirm() {
     read -rp "Enter=start   s=change and save settings   t=this run only   q=cancel : " a || { echo; return 1; }
     case "$a" in
       "") return 0 ;;
-      s|S) settings_menu; settings_load; apply_overrides ;;
+      # s only shows and edits the saved settings, without this-run values mixed in; keys saved there are dropped from OVR, the rest is re-applied afterwards
+      s|S) settings_load; settings_menu; settings_load; apply_overrides ;;
       t|T) settings_menu ovr; apply_overrides ;;
       q|Q) log_info "Cancelled"; return 1 ;;
     esac
@@ -2933,7 +2934,7 @@ settings_edit_item() {
       fi
       CFG[SOCKS_USER]=$u; CFG[SOCKS_PASS]=$p
       if [ "$target" = ovr ]; then OVR[SOCKS_USER]=$u; OVR[SOCKS_PASS]=$p
-      else settings_save; ev "CONFIG SOCKS_AUTH -> ${u:+on(user=$u)}${u:-off}"; fi
+      else settings_save; unset 'OVR[SOCKS_USER]' 'OVR[SOCKS_PASS]'; ev "CONFIG SOCKS_AUTH -> ${u:+on(user=$u)}${u:-off}"; fi
       log "Set: $(cfg_label SOCKS_AUTH)"; _settings_restart_note "$k" "$target"; _pause; return 0 ;;
   esac
   settings_validate "$k" "$v" || { _pause; return 0; }
@@ -2941,7 +2942,7 @@ settings_edit_item() {
   if [ "$target" = ovr ]; then
     OVR[$k]=$v; log "This run uses: $(cfg_label "$k")"
   else
-    settings_save; ev "CONFIG $k: ${old} -> ${v}"; log "Saved: $(cfg_label "$k")"
+    settings_save; unset "OVR[$k]"; ev "CONFIG $k: ${old} -> ${v}"; log "Saved: $(cfg_label "$k")"
     case "$k" in WATCH|AUTOSTART) apply_service_prefs ;; esac
   fi
   _settings_restart_note "$k" "$target"

@@ -2027,7 +2027,8 @@ start_confirm() {
     read -rp "回车=启动   s=修改并保存设置   t=只改本次   q=取消 : " a || { echo; return 1; }
     case "$a" in
       "") return 0 ;;
-      s|S) settings_menu; settings_load; apply_overrides ;;
+      # s 只看和改已保存的设置，「本次」的值不掺进去；在 s 里保存过的键会从 OVR 里移除，返回后再叠加剩下的
+      s|S) settings_load; settings_menu; settings_load; apply_overrides ;;
       t|T) settings_menu ovr; apply_overrides ;;
       q|Q) log_info "已取消"; return 1 ;;
     esac
@@ -2933,7 +2934,7 @@ settings_edit_item() {
       fi
       CFG[SOCKS_USER]=$u; CFG[SOCKS_PASS]=$p
       if [ "$target" = ovr ]; then OVR[SOCKS_USER]=$u; OVR[SOCKS_PASS]=$p
-      else settings_save; ev "CONFIG SOCKS_AUTH -> ${u:+on(user=$u)}${u:-off}"; fi
+      else settings_save; unset 'OVR[SOCKS_USER]' 'OVR[SOCKS_PASS]'; ev "CONFIG SOCKS_AUTH -> ${u:+on(user=$u)}${u:-off}"; fi
       log "已设置：$(cfg_label SOCKS_AUTH)"; _settings_restart_note "$k" "$target"; _pause; return 0 ;;
   esac
   settings_validate "$k" "$v" || { _pause; return 0; }
@@ -2941,7 +2942,7 @@ settings_edit_item() {
   if [ "$target" = ovr ]; then
     OVR[$k]=$v; log "本次使用：$(cfg_label "$k")"
   else
-    settings_save; ev "CONFIG $k: ${old} -> ${v}"; log "已保存：$(cfg_label "$k")"
+    settings_save; unset "OVR[$k]"; ev "CONFIG $k: ${old} -> ${v}"; log "已保存：$(cfg_label "$k")"
     case "$k" in WATCH|AUTOSTART) apply_service_prefs ;; esac
   fi
   _settings_restart_note "$k" "$target"
