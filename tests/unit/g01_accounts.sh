@@ -64,6 +64,22 @@ check_eq "添加，末尾没有换行：两个账户都读得出" "a.example.com
 printf 'A|u1|p1|a.example.com|\n' > "$ACC"; add_b; check "添加，末尾有换行：不多出空行" cmp <(printf 'A|u1|p1|a.example.com|\nB|u2|p2|b.example.com|\n') "$ACC"
 : > "$ACC"; add_b; check "添加，空文件：第一行不是空行" cmp <(printf 'B|u2|p2|b.example.com|\n') "$ACC"
 
+# 账户文件是符号链接：改真实文件，链接不变
+linked() { rm -rf /tmp/real "$ACC" /tmp/mk; mkdir -p /tmp/real; printf '# x\nA|u1|p1|a.example.com|\nB|u2|p2|b.example.com|\n' > /tmp/real/acc; chmod 644 /tmp/real/acc; ln -s "$1" "$ACC"; settings 'ACCOUNT=1'; }
+clean() { check_eq "$1：链接不变" "$2" "$(readlink "$ACC")"; check_eq "$1：没有临时文件" "$3" "$(ls -A /tmp/real; ls -d "$ACC".* 2>/dev/null)"; }
+SPY='mktemp() { echo "$*" >> /tmp/mk; command mktemp "$@"; }; manage_accounts'
+linked /tmp/real/acc; ui "$SPY" '2\n1\nN\n\n\n\n\n\nx0\n'
+check "链接，修改：真实文件改好了" cmp <(printf '# x\nN|u1|p1|a.example.com|\nB|u2|p2|b.example.com|\n') /tmp/real/acc; clean "链接，修改" /tmp/real/acc acc
+check_eq "链接，修改：真实文件权限 600" 600 "$(stat -c %a /tmp/real/acc)"; check_eq "链接，修改：临时文件建在真实文件旁边" "/tmp/real/acc.XXXXXX" "$(cat /tmp/mk)"
+linked ../tmp/real/acc; ui manage_accounts '4\n1\nx0\n'   # 相对路径的链接
+check "链接，删除：真实文件改好了" cmp <(printf '# x\nB|u2|p2|b.example.com|\n') /tmp/real/acc; clean "链接，删除" ../tmp/real/acc acc; check_eq "链接，删除：真实文件权限 600" 600 "$(stat -c %a /tmp/real/acc)"
+# 选好账户以后、写入之前链接失效
+if is_zh; then T_EF="修改失败"; T_DF="删除失败"; else T_EF="Edit failed"; T_DF="Delete failed"; fi
+GONE='eval "_rw$(declare -f _account_rewrite | tail -c +17)"; _account_rewrite() { rm -f /tmp/real/acc; _rw "$@"; }; manage_accounts'
+linked /tmp/real/acc; ui "$GONE" '2\n1\nN\n\n\n\n\n\nx0\n'; check_has "链接失效，修改：报失败" "$T_EF" "$UI_OUT"; check_lacks "链接失效，修改：不说已修改" "$T_MOD" "$UI_OUT"; clean "链接失效，修改" /tmp/real/acc ""
+linked /tmp/real/acc; ui "$GONE" '4\n1\nx0\n'; check_has "链接失效，删除：报失败" "$T_DF" "$UI_OUT"; clean "链接失效，删除" /tmp/real/acc ""; check_eq "链接失效，删除：默认账户不动" 1 "$(default_no)"
+rm -rf /tmp/real "$ACC"
+
 # 默认账户与列表
 three() { accounts 'A|u1|p1|a.example.com|' 'B|u2|p2|b.example.com|g2|nc' 'C|u3|p3|c.example.com|'; settings 'ACCOUNT=1' 'SOCKS_PORT=8585'; }
 three; ui manage_accounts '3\n2\nx0\n'

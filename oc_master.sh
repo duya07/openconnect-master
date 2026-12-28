@@ -739,8 +739,9 @@ _account_pick() {
 # 改写第 $1 个账户那一行为 $2；不给 $2 就是删掉它。其它行逐字节不变，目标行原有的行尾回车也保留
 # 先写同目录的 600 临时文件再替换。不把内容传给 awk / sed：密码会出现在进程参数里
 _account_rewrite() {
-  local LC_ALL=C k=0 ok=1 l nl cr tmp
-  tmp=$(mktemp "${ACCOUNTS_FILE}.XXXXXX") || return 1
+  local LC_ALL=C k=0 ok=1 l nl cr tmp f
+  # 账户文件可能是符号链接：改它指向的真实文件，链接留着；链接失效就算写入失败
+  f=$(readlink -e "$ACCOUNTS_FILE") && tmp=$(mktemp "$f.XXXXXX") || return 1
   while :; do
     nl=$'\n'; IFS= read -r l || { [ -n "$l" ] || break; nl=""; }
     if ! [[ "$l" =~ ^[[:space:]]*(#|$) ]]; then
@@ -752,8 +753,8 @@ _account_rewrite() {
       fi
     fi
     printf '%s%s' "$l" "$nl" 2>/dev/null || { ok=0; break; }
-  done < "$ACCOUNTS_FILE" > "$tmp"
-  if [ $ok = 1 ] && chmod 600 "$tmp" && mv -f "$tmp" "$ACCOUNTS_FILE"; then return 0; fi
+  done < "$f" > "$tmp"
+  if [ $ok = 1 ] && chmod 600 "$tmp" && mv -f "$tmp" "$f"; then return 0; fi
   rm -f "$tmp"; return 1
 }
 # 带原值的提问 → ASK。回车＝不变；$3=1 时输入 - 清空，否则不接受。$1=名称 $2=原值

@@ -739,8 +739,9 @@ _account_pick() {
 # Replace the line of account $1 with $2; without $2 it is deleted. Other lines stay byte for byte, and a trailing carriage return on the target line is kept
 # Written to a 600 temporary file in the same directory, then swapped in. The content is not passed to awk / sed: the password would show up in process arguments
 _account_rewrite() {
-  local LC_ALL=C k=0 ok=1 l nl cr tmp
-  tmp=$(mktemp "${ACCOUNTS_FILE}.XXXXXX") || return 1
+  local LC_ALL=C k=0 ok=1 l nl cr tmp f
+  # The accounts file may be a symlink: edit the real file and keep the link; a broken link counts as a write failure
+  f=$(readlink -e "$ACCOUNTS_FILE") && tmp=$(mktemp "$f.XXXXXX") || return 1
   while :; do
     nl=$'\n'; IFS= read -r l || { [ -n "$l" ] || break; nl=""; }
     if ! [[ "$l" =~ ^[[:space:]]*(#|$) ]]; then
@@ -752,8 +753,8 @@ _account_rewrite() {
       fi
     fi
     printf '%s%s' "$l" "$nl" 2>/dev/null || { ok=0; break; }
-  done < "$ACCOUNTS_FILE" > "$tmp"
-  if [ $ok = 1 ] && chmod 600 "$tmp" && mv -f "$tmp" "$ACCOUNTS_FILE"; then return 0; fi
+  done < "$f" > "$tmp"
+  if [ $ok = 1 ] && chmod 600 "$tmp" && mv -f "$tmp" "$f"; then return 0; fi
   rm -f "$tmp"; return 1
 }
 # Ask with the current value shown -> ASK. Enter = unchanged; with $3=1 a - clears it, otherwise - is refused. $1=label $2=current value
