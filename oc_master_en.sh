@@ -451,6 +451,11 @@ check_rt_conflict() {
 }
 is_vpn_running() { [ -f "$PID_FILE" ] || return 1; local pid; pid="$(cat "$PID_FILE" 2>/dev/null || echo "")"; [[ "$pid" =~ ^[0-9]+$ ]] || { rm -f "$PID_FILE"; return 1; }; ps -p "$pid" -o comm= 2>/dev/null | grep -q "^openconnect$"; }
 _check_port_free() { local port="$1"; ensure_cmd_ss || true; if command -v ss &>/dev/null && ss -lntup 2>/dev/null | _gq ":${port} "; then return 1; fi; return 0; }
+# For the preflight: a port is usable if it is free, or if it is held by this tool's own running session (a restart stops that first)
+_port_usable() {
+  if { svc_active || is_vpn_running; } && [ "$(sed -n 's/^SOCKS_PORT=//p' "$STATE_FILE" 2>/dev/null)" = "$1" ]; then return 0; fi
+  _check_port_free "$1"
+}
 
 # --- SSH protection routes (used by Default mode) ---
 setup_ssh_protect_routes() {
@@ -1709,6 +1714,21 @@ dns_fast_apply() {
   return 0
 }
 
+# Before each reconnect, check whether the gateway name moved to another address (only needed with the kill switch on, where the address is fixed in the firewall exception and in --resolve).
+# If the old address is still among the results, or nothing resolves right now, keep it. The new address is allowed before the old exception is removed, so there is no gap
+gw_refresh() {
+  [ "${CFG[MODE]}" = netns ] && [ -n "$GW_IP" ] || return 0
+  local all new; local -a NSX=("$IP_CMD" netns exec "$NETNS_NAME")
+  all=$(timeout 5 getent ahostsv4 "$GW_NAME" 2>/dev/null | awk '{print $1}')
+  [ -n "$all" ] || return 0
+  grep -qxF "$GW_IP" <<<"$all" && return 0
+  new=${all%%$'\n'*}
+  "${NSX[@]}" iptables -w -I OUTPUT 1 -d "$new" -j ACCEPT || { ev "SUP gateway-moved rule-failed to=$new"; return 0; }
+  "${NSX[@]}" iptables -w -D OUTPUT -d "$GW_IP" -j ACCEPT 2>/dev/null
+  ev "SUP gateway-moved host=$GW_NAME from=$GW_IP to=$new"; sup_log "Gateway $GW_NAME has a new address: $GW_IP → $new"
+  GW_IP=$new; sup_build_oc
+}
+
 # Kill switch (netns only): inside netns only the tunnel is allowed; the VPN gateway itself and veth replies are exceptions
 ks_apply() {
   local NSX=("$IP_CMD" netns exec "$NETNS_NAME")
@@ -1960,7 +1980,7 @@ _supervise() {
     read -r -a B <<<"${LIVE[BACKOFF]}"; [ ${#B[@]} -gt 0 ] || B=(30)
     if [ "$EVER_UP" = 1 ]; then set_phase reconnecting; else set_phase connecting; fi
     [ "${kind:-}" = planned ] || attempts+=("$(now_s)")
-    [ "$SESSION_N" -gt 0 ] && sup_reset_net
+    [ "$SESSION_N" -gt 0 ] && { sup_reset_net; gw_refresh; }
     sup_launch_oc
     sup_log "Starting openconnect (attempt #$SESSION_N, pid $OC_PID)"
     up=0; t0=$(now_s); PLANNED_SENT=0; rm -f "$PLANNED_REQ"
@@ -2066,7 +2086,7 @@ start_preflight() {
       ensure_pkg_iptables
       ensure_cmd_gost || return 1
       if [ "${CFG[FORWARDER]}" = socat ]; then ensure_cmd_socat || return 1; fi
-      _check_port_free "${CFG[SOCKS_PORT]}" || { log_err "Port ${CFG[SOCKS_PORT]} is already in use; pick another (Settings -> SOCKS5 port)."; return 1; }
+      _port_usable "${CFG[SOCKS_PORT]}" || { log_err "Port ${CFG[SOCKS_PORT]} is already in use; pick another (Settings -> SOCKS5 port)."; return 1; }
       [ "${CFG[LISTEN]}" = 0.0.0.0 ] && [ -z "${CFG[SOCKS_USER]}" ] && log_warn "SOCKS5 is open on all interfaces without authentication - anyone can use your proxy. Setting up authentication is recommended."
       if [ "${CFG[KILL_SWITCH]}" = proxy ]; then
         [ "$(proxies_count)" -gt 0 ] || { log_err "Kill switch is set to [Fallback proxy], but there are no fallback proxies yet: add one via main menu 11 or ocm proxy add first."; return 1; }
@@ -2077,7 +2097,7 @@ start_preflight() {
       ;;
     ocproxy)
       ensure_pkg_ocproxy
-      _check_port_free "${CFG[SOCKS_PORT]}" || { log_err "Port ${CFG[SOCKS_PORT]} is already in use."; return 1; } ;;
+      _port_usable "${CFG[SOCKS_PORT]}" || { log_err "Port ${CFG[SOCKS_PORT]} is already in use."; return 1; } ;;
     default) check_atd ;;
   esac
   return 0
@@ -2111,14 +2131,16 @@ start_confirm() {
   done
 }
 
-cmd_start() { # $1=1 interactive confirmation
-  local interactive="${1:-0}" rc=0
+cmd_start() { # $1=1 interactive confirmation  $2=1 restart: the running session is stopped only after confirmation and checks have passed
+  local interactive="${1:-0}" restart="${2:-0}" rc=0
   check_root
-  if svc_active; then log_err "VPN is already running (phase: $(get_phase)). To change settings use ocm restart."; return 3; fi
-  if is_vpn_running; then log_err "Found an openconnect not managed by systemd (pid $(cat "$PID_FILE" 2>/dev/null), possibly started by an old version). Run ocm stop first to clean up."; return 3; fi
+  if [ "$restart" = 1 ]; then svc_active || is_vpn_running || restart=0
+  elif svc_active; then log_err "VPN is already running (phase: $(get_phase)). To change settings use ocm restart."; return 3
+  elif is_vpn_running; then log_err "Found an openconnect not managed by systemd (pid $(cat "$PID_FILE" 2>/dev/null), possibly started by an old version). Run ocm stop first to clean up."; return 3; fi
   settings_load; apply_overrides
   if [ "$interactive" = 1 ]; then start_confirm || return 1; fi
   start_preflight || return 1
+  if [ "$restart" = 1 ]; then cmd_stop || return 1; sleep 2; fi
   if [ "$OPT_SAVE" = 1 ]; then settings_save; log "Saved this run's settings as the defaults."; fi
   mkdir -p "$LAUNCH_DIR"
   LAUNCH_LOG="$LAUNCH_DIR/$(date +%Y%m%d-%H%M%S)-start.log"; : > "$LAUNCH_LOG"; chmod 640 "$LAUNCH_LOG"
@@ -3181,7 +3203,7 @@ main_menu() {
   read -rp "Please select [0-11]: " c || { echo; log_info "Standard input ended, exiting."; exit 0; }
   case "$c" in
     1) OVR=(); cmd_start 1 || true ;;
-    2) if svc_active; then OVR=(); cmd_stop || true; sleep 2; fi; cmd_start 1 || true ;;
+    2) OVR=(); cmd_start 1 1 || true ;;
     3) cmd_stop || true ;;
     4) status_menu ;;
     5) settings_menu ;;
@@ -3328,7 +3350,7 @@ main_entry() {
     -h|--help|help) usage ;;
     -V|--version|version) echo "OpenConnect Master Manager v${VERSION}" ;;
     start)         shift; parse_start_opts "$@"; cmd_start "$INTERACTIVE" ;;
-    restart)       shift; parse_start_opts "$@"; check_root; cmd_stop; sleep 2; cmd_start "$INTERACTIVE" ;;
+    restart)       shift; parse_start_opts "$@"; cmd_start "$INTERACTIVE" 1 ;;
     stop)          cmd_stop ;;
     status)        shift; cmd_status "${1:-}" ;;
     log|logs)      shift; cmd_log "$@" ;;

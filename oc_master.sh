@@ -451,6 +451,11 @@ check_rt_conflict() {
 }
 is_vpn_running() { [ -f "$PID_FILE" ] || return 1; local pid; pid="$(cat "$PID_FILE" 2>/dev/null || echo "")"; [[ "$pid" =~ ^[0-9]+$ ]] || { rm -f "$PID_FILE"; return 1; }; ps -p "$pid" -o comm= 2>/dev/null | grep -q "^openconnect$"; }
 _check_port_free() { local port="$1"; ensure_cmd_ss || true; if command -v ss &>/dev/null && ss -lntup 2>/dev/null | _gq ":${port} "; then return 1; fi; return 0; }
+# 启动前检查用：端口空着，或者占着它的就是正在运行的本程序会话（重启时会先停掉），都算可用
+_port_usable() {
+  if { svc_active || is_vpn_running; } && [ "$(sed -n 's/^SOCKS_PORT=//p' "$STATE_FILE" 2>/dev/null)" = "$1" ]; then return 0; fi
+  _check_port_free "$1"
+}
 
 # --- SSH 保护路由 (默认模式使用) ---
 setup_ssh_protect_routes() {
@@ -1709,6 +1714,21 @@ dns_fast_apply() {
   return 0
 }
 
+# 每次重连前看网关域名是否换了地址（只有断线保护开着时才需要：那时地址写死在防火墙例外和 --resolve 里）。
+# 旧地址仍在解析结果里、或暂时解析不到，就保持不变。先放行新地址再删旧例外，中间不留空档
+gw_refresh() {
+  [ "${CFG[MODE]}" = netns ] && [ -n "$GW_IP" ] || return 0
+  local all new; local -a NSX=("$IP_CMD" netns exec "$NETNS_NAME")
+  all=$(timeout 5 getent ahostsv4 "$GW_NAME" 2>/dev/null | awk '{print $1}')
+  [ -n "$all" ] || return 0
+  grep -qxF "$GW_IP" <<<"$all" && return 0
+  new=${all%%$'\n'*}
+  "${NSX[@]}" iptables -w -I OUTPUT 1 -d "$new" -j ACCEPT || { ev "SUP gateway-moved rule-failed to=$new"; return 0; }
+  "${NSX[@]}" iptables -w -D OUTPUT -d "$GW_IP" -j ACCEPT 2>/dev/null
+  ev "SUP gateway-moved host=$GW_NAME from=$GW_IP to=$new"; sup_log "网关 $GW_NAME 的地址变了：$GW_IP → $new"
+  GW_IP=$new; sup_build_oc
+}
+
 # 断线保护（仅 netns）：netns 内只允许走隧道；VPN 网关本身与 veth 回包例外
 ks_apply() {
   local NSX=("$IP_CMD" netns exec "$NETNS_NAME")
@@ -1960,7 +1980,7 @@ _supervise() {
     read -r -a B <<<"${LIVE[BACKOFF]}"; [ ${#B[@]} -gt 0 ] || B=(30)
     if [ "$EVER_UP" = 1 ]; then set_phase reconnecting; else set_phase connecting; fi
     [ "${kind:-}" = planned ] || attempts+=("$(now_s)")
-    [ "$SESSION_N" -gt 0 ] && sup_reset_net
+    [ "$SESSION_N" -gt 0 ] && { sup_reset_net; gw_refresh; }
     sup_launch_oc
     sup_log "启动 openconnect（第 $SESSION_N 次，pid $OC_PID）"
     up=0; t0=$(now_s); PLANNED_SENT=0; rm -f "$PLANNED_REQ"
@@ -2066,7 +2086,7 @@ start_preflight() {
       ensure_pkg_iptables
       ensure_cmd_gost || return 1
       if [ "${CFG[FORWARDER]}" = socat ]; then ensure_cmd_socat || return 1; fi
-      _check_port_free "${CFG[SOCKS_PORT]}" || { log_err "端口 ${CFG[SOCKS_PORT]} 已被占用，换一个（设置 → SOCKS5 端口）。"; return 1; }
+      _port_usable "${CFG[SOCKS_PORT]}" || { log_err "端口 ${CFG[SOCKS_PORT]} 已被占用，换一个（设置 → SOCKS5 端口）。"; return 1; }
       [ "${CFG[LISTEN]}" = 0.0.0.0 ] && [ -z "${CFG[SOCKS_USER]}" ] && log_warn "SOCKS5 对全部网卡开放且没有认证——任何人都能用你的代理。建议设置认证。"
       if [ "${CFG[KILL_SWITCH]}" = proxy ]; then
         [ "$(proxies_count)" -gt 0 ] || { log_err "断线保护设为「回落代理」，但还没有回落代理：先在主菜单 11 或用 ocm proxy add 添加。"; return 1; }
@@ -2077,7 +2097,7 @@ start_preflight() {
       ;;
     ocproxy)
       ensure_pkg_ocproxy
-      _check_port_free "${CFG[SOCKS_PORT]}" || { log_err "端口 ${CFG[SOCKS_PORT]} 已被占用。"; return 1; } ;;
+      _port_usable "${CFG[SOCKS_PORT]}" || { log_err "端口 ${CFG[SOCKS_PORT]} 已被占用。"; return 1; } ;;
     default) check_atd ;;
   esac
   return 0
@@ -2111,14 +2131,16 @@ start_confirm() {
   done
 }
 
-cmd_start() { # $1=1 交互确认
-  local interactive="${1:-0}" rc=0
+cmd_start() { # $1=1 交互确认  $2=1 重启：确认和检查都通过后，才停掉正在运行的会话
+  local interactive="${1:-0}" restart="${2:-0}" rc=0
   check_root
-  if svc_active; then log_err "VPN 已在运行（阶段：$(get_phase)）。要换设置请用 ocm restart。"; return 3; fi
-  if is_vpn_running; then log_err "检测到不受 systemd 托管的 openconnect（pid $(cat "$PID_FILE" 2>/dev/null)，可能是旧版启动的）。先 ocm stop 清理。"; return 3; fi
+  if [ "$restart" = 1 ]; then svc_active || is_vpn_running || restart=0
+  elif svc_active; then log_err "VPN 已在运行（阶段：$(get_phase)）。要换设置请用 ocm restart。"; return 3
+  elif is_vpn_running; then log_err "检测到不受 systemd 托管的 openconnect（pid $(cat "$PID_FILE" 2>/dev/null)，可能是旧版启动的）。先 ocm stop 清理。"; return 3; fi
   settings_load; apply_overrides
   if [ "$interactive" = 1 ]; then start_confirm || return 1; fi
   start_preflight || return 1
+  if [ "$restart" = 1 ]; then cmd_stop || return 1; sleep 2; fi
   if [ "$OPT_SAVE" = 1 ]; then settings_save; log "已把本次设置保存为默认。"; fi
   mkdir -p "$LAUNCH_DIR"
   LAUNCH_LOG="$LAUNCH_DIR/$(date +%Y%m%d-%H%M%S)-start.log"; : > "$LAUNCH_LOG"; chmod 640 "$LAUNCH_LOG"
@@ -3181,7 +3203,7 @@ main_menu() {
   read -rp "请选择 [0-11]: " c || { echo; log_info "标准输入已结束，退出。"; exit 0; }
   case "$c" in
     1) OVR=(); cmd_start 1 || true ;;
-    2) if svc_active; then OVR=(); cmd_stop || true; sleep 2; fi; cmd_start 1 || true ;;
+    2) OVR=(); cmd_start 1 1 || true ;;
     3) cmd_stop || true ;;
     4) status_menu ;;
     5) settings_menu ;;
@@ -3328,7 +3350,7 @@ main_entry() {
     -h|--help|help) usage ;;
     -V|--version|version) echo "OpenConnect Master Manager v${VERSION}" ;;
     start)         shift; parse_start_opts "$@"; cmd_start "$INTERACTIVE" ;;
-    restart)       shift; parse_start_opts "$@"; check_root; cmd_stop; sleep 2; cmd_start "$INTERACTIVE" ;;
+    restart)       shift; parse_start_opts "$@"; cmd_start "$INTERACTIVE" 1 ;;
     stop)          cmd_stop ;;
     status)        shift; cmd_status "${1:-}" ;;
     log|logs)      shift; cmd_log "$@" ;;

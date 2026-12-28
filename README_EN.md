@@ -400,6 +400,8 @@ ip netns exec ocm_vpn_space ss -lntp            # gost listens inside the netns
 - 🔧 **Fixed**: a SOCKS5 password containing characters such as `#` or `%` kept the proxy from starting, or took effect as something else. It now works exactly as typed (also while the fallback proxy is in use)
 - 🔧 **Fixed**: Netns mode never connected when the host firewall drops forwarded traffic (common with Docker or ufw). Two rules tagged `ocm-netns` now allow just this tool's own virtual interface; they are removed on stop
 - 🔧 **Fixed**: with a loopback DNS server on the host (Ubuntu's default `127.0.0.53`) and the kill switch off, Netns mode could not resolve the gateway and never connected. The real upstream servers recorded by systemd-resolved are now used
+- 🔧 **Fixed**: restart (menu 2 / `ocm restart`) used to stop first and check afterwards, so cancelling or a failed check left the VPN down. It now stops only after confirmation and all checks have passed
+- 🔧 **Fixed**: with the kill switch on, a VPN gateway whose name moved to a new address was still contacted at the old one. The name is now resolved again before each reconnect
 
 ### v8.2.0 (2026-11-13)
 
