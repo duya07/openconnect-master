@@ -585,13 +585,15 @@ EOT
     accounts_list   # v8：列表不再显示密码列
     sep; echo "  1) 添加  2) 删除  3) 返回"; read -rp "选择 [1-3]: " c || { echo; log_info "标准输入已结束，返回。"; return 0; }
     case "$c" in
-      1) read -rp "显示名: " d; read -rp "用户: " u; read -sp "密码: " p; echo; read -rp "主机: " h; read -rp "认证组(可选): " g; read -rp "协议(可选，留空=用设置里的全局协议；anyconnect/pulse/nc/gp/fortinet/array): " pr
+      1) IFS= read -rp "显示名: " d; IFS= read -rp "用户: " u; IFS= read -rsp "密码: " p; echo; IFS= read -rp "主机: " h; IFS= read -rp "认证组(可选): " g; IFS= read -rp "协议(可选，留空=用设置里的全局协议；anyconnect/pulse/nc/gp/fortinet/array): " pr
          case "${pr:-}" in ""|anyconnect|pulse|nc|gp|fortinet|array) ;; *) log_err "未知协议：$pr"; read -n1 -s -p "按任意键继续"; continue;; esac
          [ -z "$d" ] || [ -z "$u" ] || [ -z "$p" ] || [ -z "$h" ] && { log_err "必填项不能为空"; read -n1 -s -p "按任意键继续"; continue; }
          # 账户文件用 | 分字段（cut -d'|'），任一字段含 | 都会错位（密码 pa|ss 会被读成 pa）
          case "$d$u$p$h$g$pr" in *"|"*) log_err "任何字段都不能包含 | 字符"; read -n1 -s -p "按任意键继续"; continue;; esac
          echo "$d|$u|$p|$h|$g${pr:+|$pr}" >> "$ACCOUNTS_FILE"; chmod 600 "$ACCOUNTS_FILE" || true; log "已添加 $d"; read -n1 -s -p "按任意键继续";;
-      2) mapfile -t A < <(grep -vE '^\s*#|^\s*$' "$ACCOUNTS_FILE"); [ ${#A[@]} -eq 0 ] && { log_info "无账户"; sleep 1; continue; }
+      2) # 运行中删账户会改变序号：崩溃重启按序号重新载入时会连错账户
+         if svc_active || is_vpn_running; then log_err "VPN 正在运行，先停止再删除账户。"; read -n1 -s -p "按任意键继续"; continue; fi
+         mapfile -t A < <(grep -vE '^\s*#|^\s*$' "$ACCOUNTS_FILE"); [ ${#A[@]} -eq 0 ] && { log_info "无账户"; sleep 1; continue; }
          read -rp "输入要删除的序号: " i; [[ "$i" =~ ^[0-9]+$ ]] && [ "$i" -ge 1 ] && [ "$i" -le "${#A[@]}" ] || { log_err "无效序号"; continue; }
          # 按"过滤后列表里的第 i 条"精确删除一行。原先用 grep -vF 删整行字符串有两个坑：
          # ① 删最后一条时 grep 没有输出、返回 1，`&& mv` 于是不执行——文件原样没动却照样
@@ -599,11 +601,20 @@ EOT
          if ! awk -v n="$i" 'BEGIN{k=0} /^[[:space:]]*#/ || /^[[:space:]]*$/ {print; next} {k++; if (k!=n) print}' "$ACCOUNTS_FILE" > "${ACCOUNTS_FILE}.tmp"; then
            log_err "删除失败：无法写入临时文件。"; rm -f "${ACCOUNTS_FILE}.tmp"; read -n1 -s -p "按任意键继续"; continue
          fi
-         mv "${ACCOUNTS_FILE}.tmp" "$ACCOUNTS_FILE"; chmod 600 "$ACCOUNTS_FILE" || true; log "已删除"; read -n1 -s -p "按任意键继续";;
+         mv "${ACCOUNTS_FILE}.tmp" "$ACCOUNTS_FILE"; chmod 600 "$ACCOUNTS_FILE" || true; log "已删除"; _account_after_delete "$i"; read -n1 -s -p "按任意键继续";;
       3) break;;
       *) log_err "无效选项"; sleep 1;;
     esac
   done
+}
+# 删除第 $1 个账户后，让默认账户仍指向原来那一个；删的正是默认账户就改为第 1 个
+_account_after_delete() {
+  local old; settings_load; old=${CFG[ACCOUNT]}
+  [[ "$old" =~ ^[0-9]+$ ]] || old=1
+  if [ "$1" -lt "$old" ]; then CFG[ACCOUNT]=$((old-1)); elif [ "$1" -eq "$old" ]; then CFG[ACCOUNT]=1; else return 0; fi
+  if [ "${CFG[ACCOUNT]}" != "$old" ]; then settings_save; ev "CONFIG ACCOUNT: $old -> ${CFG[ACCOUNT]} (account $1 deleted)"; fi
+  if [ "$1" -eq "$old" ] && [ "$(accounts_count)" -gt 0 ]; then log_warn "默认账户已改为：$(account_field 1 1)"; fi
+  return 0
 }
 
 # ============================================================================
@@ -811,7 +822,8 @@ cfg_label() {
 #  格式：显示名|用户名|密码|VPN主机|认证组(可选)|协议(可选，覆盖全局 PROTOCOL)
 #  密码只在 supervisor 里读取并经 stdin 交给 openconnect，不 export、不打印。
 # ============================================================================
-_accounts_lines() { grep -vE '^[[:space:]]*#|^[[:space:]]*$' "$ACCOUNTS_FILE" 2>/dev/null || true; }
+# 去掉行尾回车：在 Windows 上编辑过的文件（CRLF）也能用，不改写原文件
+_accounts_lines() { { sed 's/\r$//' "$ACCOUNTS_FILE" | grep -vE '^[[:space:]]*#|^[[:space:]]*$'; } 2>/dev/null || true; }
 accounts_count() { _accounts_lines | wc -l; }
 # account_field <序号> <列号>（只取需要的列，绝不取第 3 列给显示用）
 account_field() { _accounts_lines | awk -F'|' -v n="$1" -v c="$2" 'NR==n{print $c; f=1} END{exit !f}'; }

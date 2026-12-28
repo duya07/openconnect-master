@@ -585,13 +585,15 @@ EOT
     accounts_list   # v8: the list no longer shows the password column
     sep; echo "  1) Add  2) Delete  3) Back"; read -rp "Select [1-3]: " c || { echo; log_info "Standard input ended, returning."; return 0; }
     case "$c" in
-      1) read -rp "Display name: " d; read -rp "Username: " u; read -sp "Password: " p; echo; read -rp "Host: " h; read -rp "Auth group (optional): " g; read -rp "Protocol (optional, empty = global protocol from settings; anyconnect/pulse/nc/gp/fortinet/array): " pr
+      1) IFS= read -rp "Display name: " d; IFS= read -rp "Username: " u; IFS= read -rsp "Password: " p; echo; IFS= read -rp "Host: " h; IFS= read -rp "Auth group (optional): " g; IFS= read -rp "Protocol (optional, empty = global protocol from settings; anyconnect/pulse/nc/gp/fortinet/array): " pr
          case "${pr:-}" in ""|anyconnect|pulse|nc|gp|fortinet|array) ;; *) log_err "Unknown protocol: $pr"; read -n1 -s -p "Press any key to continue"; continue;; esac
          [ -z "$d" ] || [ -z "$u" ] || [ -z "$p" ] || [ -z "$h" ] && { log_err "Required fields cannot be empty"; read -n1 -s -p "Press any key to continue"; continue; }
          # The accounts file separates fields with | (cut -d'|'); any field containing | shifts the fields (password pa|ss would be read as pa)
          case "$d$u$p$h$g$pr" in *"|"*) log_err "No field may contain the | character"; read -n1 -s -p "Press any key to continue"; continue;; esac
          echo "$d|$u|$p|$h|$g${pr:+|$pr}" >> "$ACCOUNTS_FILE"; chmod 600 "$ACCOUNTS_FILE" || true; log "Added $d"; read -n1 -s -p "Press any key to continue";;
-      2) mapfile -t A < <(grep -vE '^\s*#|^\s*$' "$ACCOUNTS_FILE"); [ ${#A[@]} -eq 0 ] && { log_info "No accounts found"; sleep 1; continue; }
+      2) # Deleting while running shifts the indexes: a restart after a crash reloads by index and would use the wrong account
+         if svc_active || is_vpn_running; then log_err "The VPN is running. Stop it before deleting an account."; read -n1 -s -p "Press any key to continue"; continue; fi
+         mapfile -t A < <(grep -vE '^\s*#|^\s*$' "$ACCOUNTS_FILE"); [ ${#A[@]} -eq 0 ] && { log_info "No accounts found"; sleep 1; continue; }
          read -rp "Enter the number to delete: " i; [[ "$i" =~ ^[0-9]+$ ]] && [ "$i" -ge 1 ] && [ "$i" -le "${#A[@]}" ] || { log_err "Invalid number"; continue; }
          # Delete exactly one line by "the i-th entry of the filtered list". The old grep -vF on the whole line had two pitfalls:
          # (1) when deleting the last entry grep prints nothing and returns 1, so `&& mv` does not run - the file is untouched yet
@@ -599,11 +601,20 @@ EOT
          if ! awk -v n="$i" 'BEGIN{k=0} /^[[:space:]]*#/ || /^[[:space:]]*$/ {print; next} {k++; if (k!=n) print}' "$ACCOUNTS_FILE" > "${ACCOUNTS_FILE}.tmp"; then
            log_err "Delete failed: cannot write the temporary file."; rm -f "${ACCOUNTS_FILE}.tmp"; read -n1 -s -p "Press any key to continue"; continue
          fi
-         mv "${ACCOUNTS_FILE}.tmp" "$ACCOUNTS_FILE"; chmod 600 "$ACCOUNTS_FILE" || true; log "Deleted"; read -n1 -s -p "Press any key to continue";;
+         mv "${ACCOUNTS_FILE}.tmp" "$ACCOUNTS_FILE"; chmod 600 "$ACCOUNTS_FILE" || true; log "Deleted"; _account_after_delete "$i"; read -n1 -s -p "Press any key to continue";;
       3) break;;
       *) log_err "Invalid option"; sleep 1;;
     esac
   done
+}
+# After deleting account $1, keep the default pointing at the same account; if the default itself was deleted, use the first
+_account_after_delete() {
+  local old; settings_load; old=${CFG[ACCOUNT]}
+  [[ "$old" =~ ^[0-9]+$ ]] || old=1
+  if [ "$1" -lt "$old" ]; then CFG[ACCOUNT]=$((old-1)); elif [ "$1" -eq "$old" ]; then CFG[ACCOUNT]=1; else return 0; fi
+  if [ "${CFG[ACCOUNT]}" != "$old" ]; then settings_save; ev "CONFIG ACCOUNT: $old -> ${CFG[ACCOUNT]} (account $1 deleted)"; fi
+  if [ "$1" -eq "$old" ] && [ "$(accounts_count)" -gt 0 ]; then log_warn "Default account is now: $(account_field 1 1)"; fi
+  return 0
 }
 
 # ============================================================================
@@ -811,7 +822,8 @@ cfg_label() {
 #  Format: DisplayName|Username|Password|VPNHost|AuthGroup(optional)|Protocol(optional, overrides the global PROTOCOL)
 #  The password is read only inside the supervisor and handed to openconnect via stdin; never exported, never printed.
 # ============================================================================
-_accounts_lines() { grep -vE '^[[:space:]]*#|^[[:space:]]*$' "$ACCOUNTS_FILE" 2>/dev/null || true; }
+# Strip a trailing CR so files edited on Windows (CRLF) work; the file itself is not rewritten
+_accounts_lines() { { sed 's/\r$//' "$ACCOUNTS_FILE" | grep -vE '^[[:space:]]*#|^[[:space:]]*$'; } 2>/dev/null || true; }
 accounts_count() { _accounts_lines | wc -l; }
 # account_field <index> <column> (only fetches the needed column; never column 3 for display)
 account_field() { _accounts_lines | awk -F'|' -v n="$1" -v c="$2" 'NR==n{print $c; f=1} END{exit !f}'; }
