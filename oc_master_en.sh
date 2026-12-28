@@ -2312,7 +2312,8 @@ cmd_start() { # $1=1 interactive confirmation  $2=1 restart: the running session
     0) local eg=0; start_probe || eg=$?
        if [ $eg = 1 ]; then
          if [ "$EG_KIND" = extra ]; then log_warn "Logged in to the VPN, but the extra probe URL cannot be reached."; else log_warn "Logged in to the VPN, but the internet cannot be reached."; fi
-         echo "   Retries continue in the background, with intervals growing to 1 hour."
+         if [ "${CFG[WATCH]}" = on ] && [ "${CFG[AUTO_RECONNECT]}" = on ]; then echo "   Retries continue in the background, with intervals growing to 1 hour."
+         else echo "   Auto-reconnect is off in the current settings."; fi
          echo "   Find out why: ocm doctor    Give up: ocm stop"
          [ "$job" = none ] || log_warn "The failsafe job stays in place: it will stop the VPN automatically."
          ev "MARK ocm start result=no-egress probe=$EG_KIND:$EG_CODE"; return 4
@@ -3519,7 +3520,7 @@ Usage: ocm [command] [options]
   -h, --help               this help
 
 Files: settings ${SETTINGS_FILE}   accounts ${ACCOUNTS_FILE}   fallback proxies ${PROXIES_FILE}   logs ${LOG_DIR}
-Exit codes: 0 success  1 failure  2 usage error  3 already running / state conflict  4 logged in but no internet access (retries continue in the background)
+Exit codes: 0 success  1 failure  2 usage error  3 already running / state conflict  4 logged in but no internet access (the VPN stays up in the background)
 Examples:
   ocm start -m netns -p nc -P 8585 --tls-only --save
   ocm log report 7

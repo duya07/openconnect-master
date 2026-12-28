@@ -1,7 +1,7 @@
 #!/bin/bash
 # B1：能登录但出不了公网时，ocm start 如实说明并以 4 退出，VPN 留在后台
 . "$(dirname "$0")/_lib.sh"
-gw_up; cl_up
+gw_up; cl_up; cl_conf WATCH=on   # 重连由观察服务发起，关着它就不会重试
 gw "iptables -I INPUT -i vpns+ -d $INET_IP -j DROP"
 T0=$SECONDS; OUT=$(cl 'ocm start 2>&1'); RC=$?; T=$((SECONDS-T0))
 require "隧道本身已建立" session_up 1

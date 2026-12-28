@@ -183,7 +183,7 @@ ocm install-service | uninstall-service
 ocm -V | -h
 ```
 
-退出码：`0` 成功、`1` 失败、`2` 用法错误、`3` 已在运行 / 状态冲突、`4` 已登录 VPN 但出不了公网（VPN 留在后台继续重试）。
+退出码：`0` 成功、`1` 失败、`2` 用法错误、`3` 已在运行 / 状态冲突、`4` 已登录 VPN 但出不了公网（VPN 留在后台；诊断服务和自动重连都开着时会继续重试）。
 
 ### 🔁 自动重连是怎么工作的
 
@@ -382,7 +382,7 @@ ip netns exec ocm_vpn_space ss -lntp            # gost 在 netns 内监听
    - 阶段显示 `failed:auth`：账号或密码错误 / 被拒，确认后重新 `ocm start`（自动重连已暂停，防止账号被锁）
    - 协议是否与网关一致（设置 → VPN 协议）
 
-   - `ocm start` 说「已登录 VPN，但访问不了公网」（退出码 4）：账号没问题，是 VPN 那边没放行流量。后台会自己重试，恢复后立刻能用；这个 VPN 本来就只给内网用的话，把 `EGRESS_CHECK` 设为 `extra` 并填 `EXTRA_PROBE_URL`，或设为 `off`
+   - `ocm start` 说「已登录 VPN，但访问不了公网」（退出码 4）：账号没问题，是 VPN 那边没放行流量。后台会自己重试（`WATCH` 或 `AUTO_RECONNECT` 关着时不会），恢复后立刻能用；这个 VPN 本来就只给内网用的话，把 `EGRESS_CHECK` 设为 `extra` 并填 `EXTRA_PROBE_URL`，或设为 `off`
 
 2. **每隔固定时间就断一次**
    - `ocm log report 7` 看「会话结束时间轴」。断开时刻都落在同一会话时长上，通常是服务器的会话上限，客户端无法延长；自动重连会在几秒内接上

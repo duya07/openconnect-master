@@ -184,7 +184,7 @@ ocm install-service | uninstall-service
 ocm -V | -h
 ```
 
-Exit codes: `0` success, `1` failure, `2` usage error, `3` already running / state conflict, `4` logged in to the VPN but no internet access (the VPN stays up and keeps retrying in the background).
+Exit codes: `0` success, `1` failure, `2` usage error, `3` already running / state conflict, `4` logged in to the VPN but no internet access (the VPN stays up in the background; retries continue if both the diagnostic service and auto-reconnect are on).
 
 ### 🔁 How Auto-Reconnect Works
 
@@ -383,7 +383,7 @@ ip netns exec ocm_vpn_space ss -lntp            # gost listens inside the netns
    - Stage shows `failed:auth`: wrong or rejected username/password; after verifying, run `ocm start` again (auto-reconnect has been paused to keep the account from being locked)
    - Check that the protocol matches the gateway (Settings → VPN protocol)
 
-   - `ocm start` says it is logged in but the internet cannot be reached (exit code 4): the account is fine, the VPN side is not passing traffic. Retries continue in the background and it works again as soon as traffic gets through; if this VPN is only meant for an internal network, set `EGRESS_CHECK` to `extra` and fill in `EXTRA_PROBE_URL`, or set it to `off`
+   - `ocm start` says it is logged in but the internet cannot be reached (exit code 4): the account is fine, the VPN side is not passing traffic. Retries continue in the background (not when `WATCH` or `AUTO_RECONNECT` is off) and it works again as soon as traffic gets through; if this VPN is only meant for an internal network, set `EGRESS_CHECK` to `extra` and fill in `EXTRA_PROBE_URL`, or set it to `off`
 
 2. **Drops at a fixed interval**
    - Check the "session end timeline" in `ocm log report 7`. If the drops all fall at the same session length, it is usually the server's session limit, which the client cannot extend; auto-reconnect will reconnect within a few seconds

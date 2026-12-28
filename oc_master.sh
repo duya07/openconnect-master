@@ -2312,7 +2312,8 @@ cmd_start() { # $1=1 交互确认  $2=1 重启：确认和检查都通过后，�
     0) local eg=0; start_probe || eg=$?
        if [ $eg = 1 ]; then
          if [ "$EG_KIND" = extra ]; then log_warn "已登录 VPN，但附加探测地址访问不了。"; else log_warn "已登录 VPN，但访问不了公网。"; fi
-         echo "   后台会继续重试，间隔逐步拉长到 1 小时。"
+         if [ "${CFG[WATCH]}" = on ] && [ "${CFG[AUTO_RECONNECT]}" = on ]; then echo "   后台会继续重试，间隔逐步拉长到 1 小时。"
+         else echo "   当前设置不会自动重连。"; fi
          echo "   查原因：ocm doctor    放弃：ocm stop"
          [ "$job" = none ] || log_warn "保底任务保留：到时会自动停止 VPN。"
          ev "MARK ocm start result=no-egress probe=$EG_KIND:$EG_CODE"; return 4
@@ -3519,7 +3520,7 @@ OpenConnect Master Manager v${VERSION}
   -h, --help               本帮助
 
 文件：设置 ${SETTINGS_FILE}   账户 ${ACCOUNTS_FILE}   回落代理 ${PROXIES_FILE}   日志 ${LOG_DIR}
-退出码：0 成功  1 失败  2 用法错误  3 已在运行 / 状态冲突  4 已登录但出不了公网（后台继续重试）
+退出码：0 成功  1 失败  2 用法错误  3 已在运行 / 状态冲突  4 已登录但出不了公网（VPN 留在后台）
 示例：
   ocm start -m netns -p nc -P 8585 --tls-only --save
   ocm log report 7
