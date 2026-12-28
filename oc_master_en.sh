@@ -3394,10 +3394,11 @@ show_status() {
       echo -e "    ${C_YELLOW}Fallback proxy:${C_RESET} using [${fn}] ${fa} (switches back automatically when the VPN recovers)"
     fi
     if [ -r "$WATCH_LIB/current" ]; then
-      local st ws eg; read -r st ws _ < "$WATCH_LIB/current"
+      local st ws rest eg; read -r st ws rest < "$WATCH_LIB/current"
       eg=$(grep -o ' eg=[0-9.]*' "$SAMPLES" 2>/dev/null | tail -n1 | cut -d= -f2 || true)
       local el; if el=$(egress_line $'\n      '); then echo -e "    ${C_YELLOW}${el}${C_RESET}"; else
       echo -e "    ${C_BOLD}Diagnosis:${C_RESET} ${st} ($(fmt_dur $(( $(now_s) - ws ))))${eg:+   last egress ${eg}}"
+      case "$st $rest" in "UP "*" chk=none"*) [ "${CFG[EGRESS_CHECK]}" != auto ] || echo -e "    This VPN only takes some networks;\n    the internet egress is not checked." ;; esac
       fi
     fi
   else
