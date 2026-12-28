@@ -2141,7 +2141,7 @@ _supervise() {
   sup_write_state
   sup_build_oc
 
-  local fails=0 authfails=0 rc kind age delay idx up t0 interval lived paced=0
+  local nosave=0 fails=0 authfails=0 rc kind age delay idx up t0 interval lived paced=0
   local -a attempts=() B=()
   while [ "$SUP_STOP" = 0 ]; do
     live_reload
@@ -2149,7 +2149,8 @@ _supervise() {
     if [ "$EVER_UP" = 1 ]; then set_phase reconnecting; else set_phase connecting; fi
     [ "${kind:-}" = planned ] || [ "$paced" = 1 ] || attempts+=("$(now_s)")
     [ "$SESSION_N" -gt 0 ] && { sup_reset_net; gw_refresh; }
-    [ "${CFG[MODE]}" = default ] && hostnet_save
+    # Connect even if this fails: the SSH protection rules do not need the backup. Say so only once per run
+    [ "${CFG[MODE]}" != default ] || hostnet_save || [ $nosave = 1 ] || { nosave=1; sup_log "Could not back up the current network settings. If the VPN exits abnormally, you may need to restore the default route and DNS by hand."; }
     sup_launch_oc
     sup_log "Starting openconnect (attempt #$SESSION_N, pid $OC_PID)"
     up=0; TUN_PART=0; t0=$(now_s); PLANNED_SENT=0; rm -f "$PLANNED_REQ"

@@ -2141,7 +2141,7 @@ _supervise() {
   sup_write_state
   sup_build_oc
 
-  local fails=0 authfails=0 rc kind age delay idx up t0 interval lived paced=0
+  local nosave=0 fails=0 authfails=0 rc kind age delay idx up t0 interval lived paced=0
   local -a attempts=() B=()
   while [ "$SUP_STOP" = 0 ]; do
     live_reload
@@ -2149,7 +2149,8 @@ _supervise() {
     if [ "$EVER_UP" = 1 ]; then set_phase reconnecting; else set_phase connecting; fi
     [ "${kind:-}" = planned ] || [ "$paced" = 1 ] || attempts+=("$(now_s)")
     [ "$SESSION_N" -gt 0 ] && { sup_reset_net; gw_refresh; }
-    [ "${CFG[MODE]}" = default ] && hostnet_save
+    # 存不下也继续连接：SSH 保护规则不靠这份备份。同一次运行只提示一次
+    [ "${CFG[MODE]}" != default ] || hostnet_save || [ $nosave = 1 ] || { nosave=1; sup_log "没能备份当前网络设置，VPN 异常退出时可能要手动恢复默认路由和 DNS。"; }
     sup_launch_oc
     sup_log "启动 openconnect（第 $SESSION_N 次，pid $OC_PID）"
     up=0; TUN_PART=0; t0=$(now_s); PLANNED_SENT=0; rm -f "$PLANNED_REQ"
