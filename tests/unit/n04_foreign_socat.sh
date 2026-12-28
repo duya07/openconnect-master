@@ -7,12 +7,12 @@ mine() { ss -Hlntp 'sport = :8585' | grep -o 'pid=[0-9]*' | cut -d= -f2; }
 sync() { lib '_fwd_sync socat 8585 127.0.0.1; echo "rc=$? up=$_FWD_UP"'; }
 
 other 9001; echo "$O 127.0.0.1" > $PF; R=$(sync); M=$(mine)
-check_eq "占着要用的地址：自己的监听照常拉起" "rc=0 up=127.0.0.1" "$R"
-check "端口 8585 是新起的进程在监听" [ -n "$M" -a "$M" != "$O" ]
-check "对账没有杀别人的进程" alive "$O"
+check_eq "占着要用的地址：对账报告已监听" "rc=0 up=127.0.0.1" "$R"
+check "占着要用的地址：自己的监听真的拉起来了" [ -n "$M" -a "$M" != "$O" ]
+sleep 0.3; check "对账没有杀别人的进程" alive "$O"
 check_eq "PID 文件改记自己的" "$M 127.0.0.1" "$(cat $PF)"
 sync >/dev/null; check_eq "对照：再对账一次，自己的进程不变" "$M" "$(mine)"
-echo "$O 10.9.9.9" >> $PF; sync >/dev/null; check "记在不再需要的地址上：对账不杀别人的" alive "$O"
+echo "$O 10.9.9.9" >> $PF; sync >/dev/null; sleep 0.5; check "记在不再需要的地址上：对账不杀别人的" alive "$O"
 printf '%s 127.0.0.1\n%s 10.9.9.9\n' "$M" "$O" > $PF; echo "$O" > $PF.v6
 lib '_fwd_teardown_socat'; sleep 0.5
 check "停止时不杀别人的" alive "$O"; check_eq "对照：停止时自己的被结束" "" "$(mine)"
