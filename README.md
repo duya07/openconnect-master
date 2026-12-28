@@ -194,7 +194,7 @@ ocm start [选项]         按保存的设置启动；选项只影响本次，�
     -P/--port N  --listen 127.0.0.1|0.0.0.0|IP,IP  --tls-only|--dtls  --fwd socat|iptables
     --kill-switch on|off|proxy  --fallback 名称|auto  --dns fast|system  --mtu N|auto  --oc-args "…"  --save  -i
 ocm stop | restart [选项] | status [-v]
-ocm log report [天数] | log tail | log snapshot [标签] | log mark <文字>
+ocm log report [天数] [--full] | log tail | log snapshot [标签] | log mark <文字>
 ocm heal on|off|status
 ocm config list [-v] | get KEY | set KEY VALUE
 ocm accounts
@@ -236,10 +236,25 @@ ocm -V | -h
 全部按大小轮转并 gzip，总量受 `LOG_MAX_MB` 限制，磁盘余量低于 400MB 时暂停写采样。
 
 ```bash
-ocm log report 7
+ocm log report 7          # 先给结论，再列最近 10 条
+ocm log report 7 --full   # 完整报告
 ```
 
-报告示例（节选）：
+开头的结论：
+
+```text
+最近 7 天
+当前    : 已停止（3h12m）
+在线    : 92.4%（不算人工停止的时间）
+断线    : 4 次，最长 12m30s
+重连    : 15 次（定时 9，其它 6）
+常见原因: 出口不通 3 次；网络中断 1 次
+最近故障: 12-27 14:03 起，持续 12m30s
+建议    : 多数故障是能登录但上不了网，
+          先运行 ocm doctor
+```
+
+「重连」是 openconnect 退出后又重连的次数；「断线」里含定时重连时会注明。后面的列表（节选）：
 
 ```text
 会话结束时间轴（离开 UP 时距认证多久；≈2h = 1h55m–2h05m）：
@@ -429,6 +444,7 @@ ip netns exec ocm_vpn_space ss -lntp            # gost 在 netns 内监听
 - ✨ **新增**：监听范围可以填多个地址，例如 `127.0.0.1,100.64.0.5`，只在这些本机地址上监听。地址暂时不在本机时 VPN 照常连接，出现后自动补上；`socat` 进程或 `iptables` 规则丢了也会自动补。`iptables` 方式下，宿主转发策略是 DROP 时外部也能连进来
 - ✨ **新增**：Netns 模式的代理端口同时支持 SOCKS5 和 HTTP，用户名和密码通用，回落代理接通时也一样（需要 gost v3）
 - ✨ **新增**：菜单「管理 VPN 账户」可以修改账户、设默认账户，列表用 `★` 标出默认。修改时直接回车表示不变，密码不显示也不进进程参数。**菜单编号变了**：删除由 2 改为 4，返回由 3 改为 0
+- ✨ **新增**：`ocm log report` 先给结论（在线占比、断线、重连、常见原因、一句建议），后面每个列表只留最近 10 条；加 `--full` 看完整报告，内容和以前一样。写错参数会提示用法并返回 2
 - 🔧 **修复**：停止后马上又启动时，状态页的「已持续」会接着上一次会话算。现在从新会话起算
 - 🔧 **变更**：回落代理需要 gost v3。装的是 v2 时，`ocm proxy test` 和启动前检查会直接说明，不再报「gost 解析不了这个代理」
 - 🔒 **安全**：异常退出后残留的 `iptables` 转发规则，在状态文件丢失时清不掉，换成「仅本机」监听后别的机器仍可能连上代理。现在每次启动按目标地址清掉残留，不动别人的规则

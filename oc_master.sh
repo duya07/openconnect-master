@@ -2703,7 +2703,7 @@ cmd_status() {
 cmd_log() {
   local sub="${1:-report}"; shift || true
   case "$sub" in
-    report)   cmd_report "${1:-7}" ;;
+    report)   cmd_report "$@" ;;
     tail)     exec tail -n 40 -F "$EVENTS" "$OCLOG" ;;
     snapshot) check_root; watch_dirs; settings_load; read_state; local f; f=$(snapshot "${1:-manual}"); ev "INCIDENT saved $f (manual)"; echo "$f" ;;
     mark)     check_root; [ $# -gt 0 ] || { log_err "用法：ocm log mark <文字>"; return 2; }; ev "MARK $*"; echo "已记录" ;;
@@ -3230,14 +3230,40 @@ _watch_loop() {
 
 # ---------------- 报告 ----------------
 cmd_report() {
-  local days="${1:-7}"; [[ "$days" =~ ^[0-9]+$ ]] || days=7
+  local days="" full=0 rc=0 srs a
+  for a in "$@"; do
+    if [ "$a" = --full ]; then full=1
+    elif [ -z "$days" ] && [[ "$a" =~ ^[0-9]{1,5}$ ]]; then days=$((10#$a))
+    else log_err "用法：ocm log report [天数] [--full]"; return 2; fi
+  done
+  days=${days:-7}; settings_load; srs=$(_dur_to_s "${CFG[SESSION_RESTART]}" || echo 0)
   local cutoff=$(( $(now_s) - days*86400 ))
-  echo "== ocm 诊断报告：最近 ${days} 天（$(date -d "@$cutoff" '+%F %T') 起）=="
+  [ $full = 0 ] || echo "== ocm 诊断报告：最近 ${days} 天（$(date -d "@$cutoff" '+%F %T') 起）=="
   # 每一段都要 || true：前台是 set -e + pipefail，没有轮转文件时 ls 失败会让整个子 shell 提前退出、后面的 cat 不执行
   { { ls -1 "$EVENTS".*.gz 2>/dev/null | sort | xargs -r zcat 2>/dev/null; } || true; cat "$EVENTS" 2>/dev/null || true; } \
-  | awk -v cut="$cutoff" -v nowe="$(now_s)" -v slo="$AGE_SUSPECT_LO" -v shi="$AGE_SUSPECT_HI" '
+  | awk -v cut="$cutoff" -v nowe="$(now_s)" -v slo="$AGE_SUSPECT_LO" -v shi="$AGE_SUSPECT_HI" -v full="$full" -v days="$days" -v srs="$srs" '
     function kv(k,   i,a){ for(i=2;i<=NF;i++){ if(index($i,k"=")==1){ return substr($i,length(k)+2) } } return "" }
     function dur(s,  d,h,m){ d=int(s/86400); h=int((s%86400)/3600); m=int((s%3600)/60); if(d>0) return sprintf("%dd%02dh%02dm",d,h,m); if(h>0) return sprintf("%dh%02dm",h,m); if(m>0) return sprintf("%dm%02ds",m,s%60); return sprintf("%ds",s) }
+    # 第 i 次故障的原因。进程退出的看 openconnect 退出时的分类；进程还在的看当时的判定
+    function cause(i) {
+      if (tt[i]=="DOWN") {
+        if (ek[i]=="auth") return "账号或密码被拒"
+        if (ek[i]=="server-terminated") return "服务器主动断开"
+        if (ek[i]=="session-expired") return "会话过期"
+        return gwf[i] ? "网关连不上" : "网络中断"
+      }
+      if (gw0[i]) return "网关连不上"
+      if (y0[i] ~ /^no-egress\(extra/) return "附加探测地址不通"
+      if (y0[i] ~ /^no-egress/) return "出口不通"
+      if (tt[i]=="FALLBACK") return "代理没走 VPN"
+      return "隧道或代理异常"
+    }
+    function st_name(s) { return s=="UP"?"已连接":s=="STOPPED"?"已停止":s=="DOWN"?"已断开":s=="STARTING"?"启动中":s=="FALLBACK"?"代理没走 VPN":s=="DEGRADED"?"已登录，但不通":s }
+    # 显示宽度：汉字算 2 列（awk 可能按字节也可能按字符计数）
+    function wid(s,  t) { t=s; gsub(/[ -~]/, "", t); return length(s)-length(t)+length(t)*2/length("→") }
+    # 列表只留最近几条：完整报告沿用原来的条数（0＝全部），默认格式 10 条
+    function from1(n, m) { if (!full) m=10; return (m>0 && n>m) ? n-m+1 : 1 }
+    function more(n, m) { if (!full && n>10) printf "  共 %d 条，只显示最近 10 条。\n  %s：ocm log report %d --full\n", n, (m?"更多":"全部"), days }
     { e=kv("e")+0 }
     $3=="STATUS" {
       from=kv("from"); to=kv("to"); held=kv("held")+0
@@ -3247,7 +3273,8 @@ cmd_report() {
         # 连续的异常状态（DOWN→STARTING→DEGRADED…）合并成一次断线，原因依次拼接
         if (to ~ /^(DOWN|DEGRADED|FALLBACK|UNMANAGED)$/) {
           if (open>0) { why[open]=why[open] " ; " to ":" kv("reason") }
-          else { n++; ts[n]=$1; fr[n]=from; tt[n]=to; why[n]=kv("reason") ((plpid!="" && kv("session_pid")==plpid) ? " [定时重连]" : ""); hf[n]=held; be[n]=e; sa[n]=kv("session_age"); open=n }
+          else { n++; ts[n]=$1; fr[n]=from; tt[n]=to; why[n]=kv("reason") ((plpid!="" && kv("session_pid")==plpid) ? " [定时重连]" : ""); hf[n]=held; be[n]=e; sa[n]=kv("session_age"); open=n; y0[n]=kv("reason"); pl[n]=(plpid!="" && kv("session_pid")==plpid); gw0[n]=gwbad; if (xk!="" && e-xe<=60) ek[n]=xk; xk="" }
+          if (gwbad || kv("gwtcp")=="FAIL") gwf[open]=1; if (kv("gwtcp")=="FAIL" && why[open]==y0[open]) gw0[open]=1
         }
         if (to=="UP" && open>0) { rec[open]=e-be[open]; open=0 }
         if (to=="STOPPED" && open>0 && kv("heal")!="1") { rec[open]=-1; open=0 }
@@ -3269,7 +3296,8 @@ cmd_report() {
     }
     # 记录器自身停机期间状态未知：正常停止时结算到停止时刻，异常退出（无 stop 行）则不计
     ($3=="SENTINEL" || $3=="WATCH") && $4=="stop" { if (last_to!="" && e>=cut) { st=(last_e<cut)?cut:last_e; if (last_to!="INIT") tm[last_to]+=e-st } ; last_to=""; last_e=0 }
-    ($3=="SENTINEL" || $3=="WATCH") && $4=="start" { last_to=""; last_e=0 }
+    ($3=="SENTINEL" || $3=="WATCH") && $4=="start" { last_to=""; last_e=0; gwbad=0 }
+    $3=="CHANGE" && / GW_REACH:/ { gwbad=(/ GW_REACH:1->0/) ? 1 : 0; if (gwbad && open>0) gwf[open]=1 }
     $3=="OC" && e>=cut {
       m=tolower($0)
       if (m ~ /dead peer|dpd/) c["DPD/对端失联"]++
@@ -3281,8 +3309,9 @@ cmd_report() {
       if (m ~ /establish/) c["隧道建立"]++
     }
     $3=="SUP" && e>=cut {
-      if ($4=="exit") { sx++; sk[kv("kind")]++ }
-      if ($4=="up") sup++
+      if ($4=="exit") { sx++; sk[kv("kind")]++; if (kv("kind")!="watch-request") { if (open<=0) { xk=kv("kind"); xe=e } else if (ek[open]=="") ek[open]=kv("kind") } }
+      if ($4=="up") { sup++; authstop=0 }
+      if ($4=="stop") authstop=(kv("reason")=="failed:auth")
       if ($4=="paused" || $4=="rate-limited") ahP++
       if ($4=="fallback") { if ($5=="on") fbn++; else if ($5=="off") fbd+=kv("dur")+0; else if ($5=="unavailable") fbu++ }
       if ($4=="planned-restart" && $5 ~ /^session=/) { plc++; plpid=kv("pid") }
@@ -3307,15 +3336,56 @@ cmd_report() {
     END {
       if (last_to!="" && last_e>0) { st=(last_e<cut)?cut:last_e; tm[last_to]+= nowe-st }
       tot=0; for (k in tm) if (k!="STOPPED") tot+=tm[k]
+      if (!full) {
+        faults=n; for (i=1;i<=n;i++) { if ((i in rec) && rec[i]>best) best=rec[i]; if (pl[i]) { faults--; continue } last=i; w=cause(i); if (!(w in cn)) { cs++; cw[cs]=w } cn[w]++ }
+        if (open>0 && !pl[open] && nowe-be[open]>best) best=nowe-be[open]
+        got=0; for (k in tm) got=1
+        if (!got && !n && !ah) { print "这段时间没有记录。"; exit 3 }
+        printf "最近 %d 天\n", days
+        if (last_to=="") print "当前    : 未知（观察服务没有在记录）"
+        else printf "当前    : %s（%s）\n", st_name(last_to), dur(nowe-last_e)
+        if (!got) print "在线    : 没有采样"
+        else if (tot<=0) print "在线    : 一直停着，没有连接"
+        else printf "在线    : %.1f%%（不算人工停止的时间）\n", ("UP" in tm) ? 100*tm["UP"]/tot : 0
+        printf "断线    : %d 次", n
+        if (n>faults) printf "（定时重连 %d）", n-faults
+        if (n) printf "，最长 %s", dur(best)
+        printf "\n重连    : %d 次（定时 %d，其它 %d）\n", sx, sk["planned"], sx-sk["planned"]
+        if (faults>0) {
+          # 出现次数最多的 3 个原因；一行放不下 44 列时换行
+          ceg=cn["出口不通"]; cgw=cn["网关连不上"]; line="常见原因: "
+          for (j=1;j<=3;j++) {
+            m=0; for (i=1;i<=cs;i++) if (cn[cw[i]]>cn[cw[m]]+0) m=i
+            if (!m) break
+            w=sprintf("%s %d 次", cw[m], cn[cw[m]]); cn[cw[m]]=0
+            if (j>1) { if (wid(line)+2+wid(w)>44) { print line "；"; line="          " } else line=line "；" }
+            line=line w
+          }
+          print line
+          printf "最近故障: %s 起，", substr(ts[last],6,5) " " substr(ts[last],12,5)
+          if (!(last in rec)) printf "还没恢复（%s）\n", dur(nowe-be[last])
+          else if (rec[last]<0) print "没恢复就停止了"
+          else printf "持续 %s\n", dur(rec[last])
+        }
+        if (authstop) printf "建议    : 账号或密码被拒，\n          先在「管理 VPN 账户」里核对\n"
+        else if (faults>0 && ceg*2>=faults) printf "建议    : 多数故障是能登录但上不了网，\n          先运行 ocm doctor\n"
+        else if (faults>0 && cgw*2>=faults) printf "建议    : 多数故障时连不上 VPN 网关，\n          可能是网关或本机网络的问题\n"
+        else if (sk["server-terminated"]+sk["session-expired"]>=3 && !srs) printf "建议    : 服务器会定时断开会话，\n          可以在设置里开「定时重连」\n"
+        else print "建议    : 没有需要处理的问题"
+      } else {
       printf "当前状态：%s（已持续 %s）\n", (last_to==""?"未知":last_to), (last_e>0?dur(nowe-last_e):"-")
       printf "状态时长："
       for (k in tm) printf " %s=%s", k, dur(tm[k])
       if (tot>0 && ("UP" in tm)) printf "  | 可用率（不计 STOPPED）%.2f%%", 100*tm["UP"]/tot
-      printf "\n\n异常/断线次数：%d\n", n
-      for (i=1;i<=n;i++) printf "  %s  %s→%s  会话已持续 %-10s 恢复用时 %-12s 原因 %s\n", ts[i], fr[i], tt[i], (sa[i] ~ /^[0-9]+$/ ? dur(sa[i]+0) : "?"), (i in rec ? (rec[i]<0?"被停止":dur(rec[i])) : "尚未恢复"), why[i]
+      printf "\n"
+      }
+      printf "\n异常/断线次数：%d\n", n
+      for (i=from1(n,0);i<=n;i++) printf "  %s  %s→%s  会话已持续 %-10s 恢复用时 %-12s 原因 %s\n", ts[i], fr[i], tt[i], (sa[i] ~ /^[0-9]+$/ ? dur(sa[i]+0) : "?"), (i in rec ? (rec[i]<0?"被停止":dur(rec[i])) : "尚未恢复"), why[i]
+      more(n)
       printf "\n会话结束时间轴（离开 UP 时距认证多久；≈2h = %s–%s）：\n", dur(slo), dur(shi)
       if (!se) print "  （暂无会话结束记录）"
-      for (i=1;i<=se;i++) printf "  %s  →%-9s 会话时长 %-10s %s%s%s  %s\n", se_ts[i], se_to[i], dur(se_age[i]), (se_man[i]?"[人工] ":""), (se_pl[i]?"[计划] ":""), (!se_man[i] && !se_pl[i] && se_age[i]>=slo && se_age[i]<=shi ? "[≈2h!] " : ""), se_why[i]
+      for (i=from1(se,0);i<=se;i++) printf "  %s  →%-9s 会话时长 %-10s %s%s%s  %s\n", se_ts[i], se_to[i], dur(se_age[i]), (se_man[i]?"[人工] ":""), (se_pl[i]?"[计划] ":""), (!se_man[i] && !se_pl[i] && se_age[i]>=slo && se_age[i]<=shi ? "[≈2h!] " : ""), se_why[i]
+      more(se)
       if (unplanned>0) printf "  非人工结束 %d 次，其中落在 ≈2h 区间 %d 次\n", unplanned, near2h
       if (plc>0) printf "  定时重连（主动登出后重连）%d 次\n", plc
       printf "  会话内短暂故障（DEGRADED，未断开）%d 次\n", blips
@@ -3323,20 +3393,25 @@ cmd_report() {
       if (sx) { printf "（"; sep=""; for (k in sk) { printf "%s%s=%d", sep, k, sk[k]; sep=" " } printf "）" }
       printf "，重新就绪 %d 次，软重连请求 %d 次，暂停或限速 %d 次", sup, wr, ahP
       if (ahT) printf "；旧版 autoheal 触发 %d 次（成功 %d / 失败 %d）", ahT, ahOK, ahF
-      printf "（最近 15 条）：\n"
+      printf "（最近 %d 条）：\n", full?15:10
       if (!ah) print "  （无）"
-      for (i=(ah>15?ah-14:1); i<=ah; i++) print "  " ahs[i]
+      for (i=from1(ah,15); i<=ah; i++) print "  " ahs[i]
+      more(ah,1)
       if (fbn || fbu) printf "回落代理：启用 / 切换 %d 次，累计使用 %s；回落代理全部不可用 %d 次\n", fbn, dur(fbd), fbu
-      printf "\n会话里程碑（最近 12 条，共 %d）：\n", sm
-      for (i=(sm>12?sm-11:1); i<=sm; i++) print "  " sms[i]
+      printf "\n会话里程碑（最近 %d 条，共 %d）：\n", full?12:10, sm
+      for (i=from1(sm,12); i<=sm; i++) print "  " sms[i]
+      more(sm,1)
       printf "\nopenconnect 关键消息统计：\n"; nc=0
       for (k in c) { printf "  %-16s %d\n", k, c[k]; nc++ }
       if (!nc) print "  （无）"
-      printf "\n字段变化（最近 15 条，共 %d）：\n", ch
-      for (i=(ch>15?ch-14:1); i<=ch; i++) print "  " chs[i]
+      printf "\n字段变化（最近 %d 条，共 %d）：\n", full?15:10, ch
+      for (i=from1(ch,15); i<=ch; i++) print "  " chs[i]
+      more(ch,1)
       printf "\n人工标记（最近 10 条，共 %d）：\n", mk
-      for (i=(mk>10?mk-9:1); i<=mk; i++) print "  " mks[i]
-    }'
+      for (i=from1(mk,10); i<=mk; i++) print "  " mks[i]
+      more(mk,1)
+    }' || rc=$?
+  [ $rc != 3 ] || return 0
   echo
   echo "最近的现场快照："; ls -1t "$INC_DIR"/*.txt 2>/dev/null | head -n 8 | sed 's/^/  /' || true
   echo
@@ -3731,7 +3806,7 @@ OpenConnect Master Manager v${VERSION}
   stop                     停止 VPN（openconnect 正常登出后清理）
   restart [选项]           停止后按（新）设置启动
   status [-v]              运行状态、诊断判定、最近事件
-  log report [天数]        断线统计 / 会话时间轴 / 自动重连记录（默认 7 天）
+  log report [天数] [--full]  断线统计：先给结论，再列最近几条（默认 7 天）；--full 完整报告
   log tail                 实时跟踪事件与 openconnect 输出
   log snapshot [标签]      立即保存一份现场快照
   log mark <文字>          在事件日志里打标记

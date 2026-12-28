@@ -2703,7 +2703,7 @@ cmd_status() {
 cmd_log() {
   local sub="${1:-report}"; shift || true
   case "$sub" in
-    report)   cmd_report "${1:-7}" ;;
+    report)   cmd_report "$@" ;;
     tail)     exec tail -n 40 -F "$EVENTS" "$OCLOG" ;;
     snapshot) check_root; watch_dirs; settings_load; read_state; local f; f=$(snapshot "${1:-manual}"); ev "INCIDENT saved $f (manual)"; echo "$f" ;;
     mark)     check_root; [ $# -gt 0 ] || { log_err "Usage: ocm log mark <text>"; return 2; }; ev "MARK $*"; echo "Recorded" ;;
@@ -3230,14 +3230,40 @@ _watch_loop() {
 
 # ---------------- Report ----------------
 cmd_report() {
-  local days="${1:-7}"; [[ "$days" =~ ^[0-9]+$ ]] || days=7
+  local days="" full=0 rc=0 srs a
+  for a in "$@"; do
+    if [ "$a" = --full ]; then full=1
+    elif [ -z "$days" ] && [[ "$a" =~ ^[0-9]{1,5}$ ]]; then days=$((10#$a))
+    else log_err "Usage: ocm log report [days] [--full]"; return 2; fi
+  done
+  days=${days:-7}; settings_load; srs=$(_dur_to_s "${CFG[SESSION_RESTART]}" || echo 0)
   local cutoff=$(( $(now_s) - days*86400 ))
-  echo "== ocm diagnostic report: last ${days} days (since $(date -d "@$cutoff" '+%F %T')) =="
+  [ $full = 0 ] || echo "== ocm diagnostic report: last ${days} days (since $(date -d "@$cutoff" '+%F %T')) =="
   # Every segment needs || true: the foreground runs with set -e + pipefail, and without rotated files a failing ls would make the whole subshell exit early, skipping the cat
   { { ls -1 "$EVENTS".*.gz 2>/dev/null | sort | xargs -r zcat 2>/dev/null; } || true; cat "$EVENTS" 2>/dev/null || true; } \
-  | awk -v cut="$cutoff" -v nowe="$(now_s)" -v slo="$AGE_SUSPECT_LO" -v shi="$AGE_SUSPECT_HI" '
+  | awk -v cut="$cutoff" -v nowe="$(now_s)" -v slo="$AGE_SUSPECT_LO" -v shi="$AGE_SUSPECT_HI" -v full="$full" -v days="$days" -v srs="$srs" '
     function kv(k,   i,a){ for(i=2;i<=NF;i++){ if(index($i,k"=")==1){ return substr($i,length(k)+2) } } return "" }
     function dur(s,  d,h,m){ d=int(s/86400); h=int((s%86400)/3600); m=int((s%3600)/60); if(d>0) return sprintf("%dd%02dh%02dm",d,h,m); if(h>0) return sprintf("%dh%02dm",h,m); if(m>0) return sprintf("%dm%02ds",m,s%60); return sprintf("%ds",s) }
+    # cause of outage i: for a process exit, the exit class of openconnect; otherwise the verdict at that moment
+    function cause(i) {
+      if (tt[i]=="DOWN") {
+        if (ek[i]=="auth") return "login rejected"
+        if (ek[i]=="server-terminated") return "ended by server"
+        if (ek[i]=="session-expired") return "session expired"
+        return gwf[i] ? "gateway down" : "network drop"
+      }
+      if (gw0[i]) return "gateway down"
+      if (y0[i] ~ /^no-egress\(extra/) return "extra URL down"
+      if (y0[i] ~ /^no-egress/) return "no internet"
+      if (tt[i]=="FALLBACK") return "proxy bypassed VPN"
+      return "tunnel/proxy fault"
+    }
+    function st_name(s) { return s=="UP"?"connected":s=="STOPPED"?"stopped":s=="DOWN"?"disconnected":s=="STARTING"?"starting":s=="FALLBACK"?"proxy bypasses the VPN":s=="DEGRADED"?"logged in, no traffic":s }
+    # display width: wide characters count 2 (awk may count bytes or characters)
+    function wid(s,  t) { t=s; gsub(/[ -~]/, "", t); return length(s)-length(t)+length(t)*2/length("→") }
+    # how many list entries to keep: the full report uses its own number (0 = all), the default format 10
+    function from1(n, m) { if (!full) m=10; return (m>0 && n>m) ? n-m+1 : 1 }
+    function more(n, m) { if (!full && n>10) printf "  %d in total, latest 10 shown.\n  %s: ocm log report %d --full\n", n, (m?"More":"All"), days }
     { e=kv("e")+0 }
     $3=="STATUS" {
       from=kv("from"); to=kv("to"); held=kv("held")+0
@@ -3247,7 +3273,8 @@ cmd_report() {
         # Consecutive abnormal states (DOWN->STARTING->DEGRADED...) are merged into one outage, with the reasons concatenated in order
         if (to ~ /^(DOWN|DEGRADED|FALLBACK|UNMANAGED)$/) {
           if (open>0) { why[open]=why[open] " ; " to ":" kv("reason") }
-          else { n++; ts[n]=$1; fr[n]=from; tt[n]=to; why[n]=kv("reason") ((plpid!="" && kv("session_pid")==plpid) ? " [planned restart]" : ""); hf[n]=held; be[n]=e; sa[n]=kv("session_age"); open=n }
+          else { n++; ts[n]=$1; fr[n]=from; tt[n]=to; why[n]=kv("reason") ((plpid!="" && kv("session_pid")==plpid) ? " [planned restart]" : ""); hf[n]=held; be[n]=e; sa[n]=kv("session_age"); open=n; y0[n]=kv("reason"); pl[n]=(plpid!="" && kv("session_pid")==plpid); gw0[n]=gwbad; if (xk!="" && e-xe<=60) ek[n]=xk; xk="" }
+          if (gwbad || kv("gwtcp")=="FAIL") gwf[open]=1; if (kv("gwtcp")=="FAIL" && why[open]==y0[open]) gw0[open]=1
         }
         if (to=="UP" && open>0) { rec[open]=e-be[open]; open=0 }
         if (to=="STOPPED" && open>0 && kv("heal")!="1") { rec[open]=-1; open=0 }
@@ -3269,7 +3296,8 @@ cmd_report() {
     }
     # State is unknown while the logger itself is down: on a normal stop, settle up to the stop time; on an abnormal exit (no stop line) do not count
     ($3=="SENTINEL" || $3=="WATCH") && $4=="stop" { if (last_to!="" && e>=cut) { st=(last_e<cut)?cut:last_e; if (last_to!="INIT") tm[last_to]+=e-st } ; last_to=""; last_e=0 }
-    ($3=="SENTINEL" || $3=="WATCH") && $4=="start" { last_to=""; last_e=0 }
+    ($3=="SENTINEL" || $3=="WATCH") && $4=="start" { last_to=""; last_e=0; gwbad=0 }
+    $3=="CHANGE" && / GW_REACH:/ { gwbad=(/ GW_REACH:1->0/) ? 1 : 0; if (gwbad && open>0) gwf[open]=1 }
     $3=="OC" && e>=cut {
       m=tolower($0)
       if (m ~ /dead peer|dpd/) c["DPD/peer lost"]++
@@ -3281,8 +3309,9 @@ cmd_report() {
       if (m ~ /establish/) c["tunnel established"]++
     }
     $3=="SUP" && e>=cut {
-      if ($4=="exit") { sx++; sk[kv("kind")]++ }
-      if ($4=="up") sup++
+      if ($4=="exit") { sx++; sk[kv("kind")]++; if (kv("kind")!="watch-request") { if (open<=0) { xk=kv("kind"); xe=e } else if (ek[open]=="") ek[open]=kv("kind") } }
+      if ($4=="up") { sup++; authstop=0 }
+      if ($4=="stop") authstop=(kv("reason")=="failed:auth")
       if ($4=="paused" || $4=="rate-limited") ahP++
       if ($4=="fallback") { if ($5=="on") fbn++; else if ($5=="off") fbd+=kv("dur")+0; else if ($5=="unavailable") fbu++ }
       if ($4=="planned-restart" && $5 ~ /^session=/) { plc++; plpid=kv("pid") }
@@ -3307,15 +3336,56 @@ cmd_report() {
     END {
       if (last_to!="" && last_e>0) { st=(last_e<cut)?cut:last_e; tm[last_to]+= nowe-st }
       tot=0; for (k in tm) if (k!="STOPPED") tot+=tm[k]
+      if (!full) {
+        faults=n; for (i=1;i<=n;i++) { if ((i in rec) && rec[i]>best) best=rec[i]; if (pl[i]) { faults--; continue } last=i; w=cause(i); if (!(w in cn)) { cs++; cw[cs]=w } cn[w]++ }
+        if (open>0 && !pl[open] && nowe-be[open]>best) best=nowe-be[open]
+        got=0; for (k in tm) got=1
+        if (!got && !n && !ah) { print "No records for this period."; exit 3 }
+        printf "Last %d days\n", days
+        if (last_to=="") print "Now     : unknown (watcher not recording)"
+        else printf "Now     : %s (%s)\n", st_name(last_to), dur(nowe-last_e)
+        if (!got) print "Online  : no samples"
+        else if (tot<=0) print "Online  : stopped all the time"
+        else printf "Online  : %.1f%% (time stopped not counted)\n", ("UP" in tm) ? 100*tm["UP"]/tot : 0
+        printf "Drops   : %d", n
+        if (n>faults) printf " (%d planned)", n-faults
+        if (n) printf ", longest %s", dur(best)
+        printf "\nReconn. : %d (planned %d, other %d)\n", sx, sk["planned"], sx-sk["planned"]
+        if (faults>0) {
+          # the 3 most frequent causes; wrapped when a line would exceed 44 columns
+          ceg=cn["no internet"]; cgw=cn["gateway down"]; line="Causes  : "
+          for (j=1;j<=3;j++) {
+            m=0; for (i=1;i<=cs;i++) if (cn[cw[i]]>cn[cw[m]]+0) m=i
+            if (!m) break
+            w=sprintf("%s %d", cw[m], cn[cw[m]]); cn[cw[m]]=0
+            if (j>1) { if (wid(line)+2+wid(w)>44) { print line ";"; line="          " } else line=line "; " }
+            line=line w
+          }
+          print line
+          printf "Latest  : %s, ", substr(ts[last],6,5) " " substr(ts[last],12,5)
+          if (!(last in rec)) printf "still down (%s)\n", dur(nowe-be[last])
+          else if (rec[last]<0) print "stopped before it recovered"
+          else printf "lasted %s\n", dur(rec[last])
+        }
+        if (authstop) printf "Advice  : username or password rejected;\n          check it in [Manage VPN Accounts]\n"
+        else if (faults>0 && ceg*2>=faults) printf "Advice  : mostly logged in but no internet;\n          run ocm doctor first\n"
+        else if (faults>0 && cgw*2>=faults) printf "Advice  : mostly the VPN gateway is down;\n          a gateway or local network problem\n"
+        else if (sk["server-terminated"]+sk["session-expired"]>=3 && !srs) printf "Advice  : the server ends sessions by time;\n          try [Planned restart] in Settings\n"
+        else print "Advice  : nothing needs attention"
+      } else {
       printf "Current status: %s (for %s)\n", (last_to==""?"unknown":last_to), (last_e>0?dur(nowe-last_e):"-")
       printf "Time in state:"
       for (k in tm) printf " %s=%s", k, dur(tm[k])
       if (tot>0 && ("UP" in tm)) printf "  | availability (excluding STOPPED) %.2f%%", 100*tm["UP"]/tot
-      printf "\n\nAnomalies/outages: %d\n", n
-      for (i=1;i<=n;i++) printf "  %s  %s→%s  session age %-10s recovered in %-12s reason %s\n", ts[i], fr[i], tt[i], (sa[i] ~ /^[0-9]+$/ ? dur(sa[i]+0) : "?"), (i in rec ? (rec[i]<0?"stopped":dur(rec[i])) : "not recovered yet"), why[i]
+      printf "\n"
+      }
+      printf "\nAnomalies/outages: %d\n", n
+      for (i=from1(n,0);i<=n;i++) printf "  %s  %s→%s  session age %-10s recovered in %-12s reason %s\n", ts[i], fr[i], tt[i], (sa[i] ~ /^[0-9]+$/ ? dur(sa[i]+0) : "?"), (i in rec ? (rec[i]<0?"stopped":dur(rec[i])) : "not recovered yet"), why[i]
+      more(n)
       printf "\nSession end timeline (time since auth when leaving UP; ≈2h = %s–%s):\n", dur(slo), dur(shi)
       if (!se) print "  (no session end records yet)"
-      for (i=1;i<=se;i++) printf "  %s  →%-9s session %-10s %s%s%s  %s\n", se_ts[i], se_to[i], dur(se_age[i]), (se_man[i]?"[manual] ":""), (se_pl[i]?"[planned] ":""), (!se_man[i] && !se_pl[i] && se_age[i]>=slo && se_age[i]<=shi ? "[≈2h!] " : ""), se_why[i]
+      for (i=from1(se,0);i<=se;i++) printf "  %s  →%-9s session %-10s %s%s%s  %s\n", se_ts[i], se_to[i], dur(se_age[i]), (se_man[i]?"[manual] ":""), (se_pl[i]?"[planned] ":""), (!se_man[i] && !se_pl[i] && se_age[i]>=slo && se_age[i]<=shi ? "[≈2h!] " : ""), se_why[i]
+      more(se)
       if (unplanned>0) printf "  %d non-manual ends, %d of them in the ≈2h window\n", unplanned, near2h
       if (plc>0) printf "  %d planned restarts (logged out and reconnected on purpose)\n", plc
       printf "  Brief in-session faults (DEGRADED, not disconnected): %d\n", blips
@@ -3323,20 +3393,25 @@ cmd_report() {
       if (sx) { printf " ("; sep=""; for (k in sk) { printf "%s%s=%d", sep, k, sk[k]; sep=" " } printf ")" }
       printf ", back up %d times, soft reconnect requests %d, paused or rate-limited %d", sup, wr, ahP
       if (ahT) printf "; legacy autoheal triggered %d times (ok %d / failed %d)", ahT, ahOK, ahF
-      printf " (last 15):\n"
+      printf " (last %d):\n", full?15:10
       if (!ah) print "  (none)"
-      for (i=(ah>15?ah-14:1); i<=ah; i++) print "  " ahs[i]
+      for (i=from1(ah,15); i<=ah; i++) print "  " ahs[i]
+      more(ah,1)
       if (fbn || fbu) printf "Fallback proxy: engaged / switched %d times, total %s; all fallback proxies unreachable %d times\n", fbn, dur(fbd), fbu
-      printf "\nSession milestones (last 12 of %d):\n", sm
-      for (i=(sm>12?sm-11:1); i<=sm; i++) print "  " sms[i]
+      printf "\nSession milestones (last %d of %d):\n", full?12:10, sm
+      for (i=from1(sm,12); i<=sm; i++) print "  " sms[i]
+      more(sm,1)
       printf "\nopenconnect key message counts:\n"; nc=0
       for (k in c) { printf "  %-16s %d\n", k, c[k]; nc++ }
       if (!nc) print "  (none)"
-      printf "\nField changes (last 15 of %d):\n", ch
-      for (i=(ch>15?ch-14:1); i<=ch; i++) print "  " chs[i]
+      printf "\nField changes (last %d of %d):\n", full?15:10, ch
+      for (i=from1(ch,15); i<=ch; i++) print "  " chs[i]
+      more(ch,1)
       printf "\nManual marks (last 10 of %d):\n", mk
-      for (i=(mk>10?mk-9:1); i<=mk; i++) print "  " mks[i]
-    }'
+      for (i=from1(mk,10); i<=mk; i++) print "  " mks[i]
+      more(mk,1)
+    }' || rc=$?
+  [ $rc != 3 ] || return 0
   echo
   echo "Recent incident snapshots:"; ls -1t "$INC_DIR"/*.txt 2>/dev/null | head -n 8 | sed 's/^/  /' || true
   echo
@@ -3731,7 +3806,7 @@ Usage: ocm [command] [options]
   stop                     stop the VPN (cleans up after openconnect logs out normally)
   restart [options]        stop, then start with the (new) settings
   status [-v]              run state, diagnostic verdict, recent events
-  log report [days]        outage stats / session timeline / auto reconnect records (default 7 days)
+  log report [days] [--full]  outage stats: conclusion first, then the latest entries (default 7 days); --full = everything
   log tail                 follow events and openconnect output live
   log snapshot [tag]       save an incident snapshot now
   log mark <text>          put a mark into the event log

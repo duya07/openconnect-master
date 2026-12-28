@@ -1,0 +1,99 @@
+== ocm 诊断报告：最近 7 天（2023-11-09 02:00:00 起）==
+当前状态：STOPPED（已持续 34m57s）
+状态时长： DOWN=17m03s STARTING=2m10s UP=1d02h46m DEGRADED=6m08s STOPPED=34m57s  | 可用率（不计 STOPPED）98.45%
+
+异常/断线次数：13
+  2023-11-15T00:13:23+0000  UP→DOWN  会话已持续 1h58m      恢复用时 1m57s        原因 openconnect-gone(state-file-still-present) [定时重连]
+  2023-11-15T02:13:23+0000  UP→DOWN  会话已持续 2h00m      恢复用时 1m57s        原因 openconnect-gone(state-file-still-present)
+  2023-11-15T04:13:23+0000  UP→DEGRADED  会话已持续 5m00s      恢复用时 1m57s        原因 no-egress(public:000) ; DOWN:openconnect-gone(state-file-still-present)
+  2023-11-15T06:13:23+0000  UP→DOWN  会话已持续 1h58m      恢复用时 1m57s        原因 openconnect-gone(state-file-still-present) [定时重连]
+  2023-11-15T08:13:23+0000  UP→DOWN  会话已持续 2h00m      恢复用时 1m57s        原因 openconnect-gone(state-file-still-present)
+  2023-11-15T10:13:23+0000  UP→DEGRADED  会话已持续 5m00s      恢复用时 1m57s        原因 no-egress(public:000) ; DOWN:openconnect-gone(state-file-still-present)
+  2023-11-15T12:13:23+0000  UP→DOWN  会话已持续 1h58m      恢复用时 1m57s        原因 openconnect-gone(state-file-still-present) [定时重连]
+  2023-11-15T14:13:23+0000  UP→DOWN  会话已持续 2h00m      恢复用时 1m57s        原因 openconnect-gone(state-file-still-present)
+  2023-11-15T16:13:23+0000  UP→DEGRADED  会话已持续 5m00s      恢复用时 1m57s        原因 no-egress(public:000) ; DOWN:openconnect-gone(state-file-still-present)
+  2023-11-15T18:13:23+0000  UP→DOWN  会话已持续 1h58m      恢复用时 1m57s        原因 openconnect-gone(state-file-still-present) [定时重连]
+  2023-11-15T20:13:23+0000  UP→DOWN  会话已持续 2h00m      恢复用时 1m57s        原因 openconnect-gone(state-file-still-present)
+  2023-11-15T22:13:23+0000  UP→DEGRADED  会话已持续 5m00s      恢复用时 1m57s        原因 no-egress(public:000) ; DOWN:openconnect-gone(state-file-still-present)
+  2023-11-16T00:13:23+0000  UP→DOWN  会话已持续 1h58m      恢复用时 1m57s        原因 openconnect-gone(state-file-still-present) [定时重连]
+
+会话结束时间轴（离开 UP 时距认证多久；≈2h = 1h55m–2h05m）：
+  2023-11-15T00:13:23+0000  →DOWN      会话时长 1h58m      [计划]   openconnect-gone(state-file-still-present)
+  2023-11-15T02:13:23+0000  →DOWN      会话时长 2h00m      [≈2h!]   openconnect-gone(state-file-still-present)
+  2023-11-15T06:13:23+0000  →DOWN      会话时长 1h58m      [计划]   openconnect-gone(state-file-still-present)
+  2023-11-15T08:13:23+0000  →DOWN      会话时长 2h00m      [≈2h!]   openconnect-gone(state-file-still-present)
+  2023-11-15T12:13:23+0000  →DOWN      会话时长 1h58m      [计划]   openconnect-gone(state-file-still-present)
+  2023-11-15T14:13:23+0000  →DOWN      会话时长 2h00m      [≈2h!]   openconnect-gone(state-file-still-present)
+  2023-11-15T18:13:23+0000  →DOWN      会话时长 1h58m      [计划]   openconnect-gone(state-file-still-present)
+  2023-11-15T20:13:23+0000  →DOWN      会话时长 2h00m      [≈2h!]   openconnect-gone(state-file-still-present)
+  2023-11-16T00:13:23+0000  →DOWN      会话时长 1h58m      [计划]   openconnect-gone(state-file-still-present)
+  2023-11-16T01:25:03+0000  →STOPPED   会话时长 1h06m      [人工]   ok
+  非人工结束 4 次，其中落在 ≈2h 区间 4 次
+  定时重连（主动登出后重连）5 次
+  会话内短暂故障（DEGRADED，未断开）4 次
+
+自动重连：openconnect 退出 13 次（watch-request=4 planned=5 server-terminated=4），重新就绪 13 次，软重连请求 4 次，暂停或限速 0 次；旧版 autoheal 触发 1 次（成功 1 / 失败 0）（最近 15 条）：
+  2023-11-15T18:15:00+0000 e=1700072100 SUP up session=10 took=5s pid=111
+  2023-11-15T20:13:24+0000 e=1700079204 SUP exit session=10 rc=1 kind=server-terminated session_age=7200 session_age_h=x was_up=1
+  2023-11-15T20:15:00+0000 e=1700079300 SUP up session=11 took=5s pid=112
+  2023-11-15T22:14:53+0000 e=1700086493 WATCH restart-request reason=degraded-90s:no-egress(public:000) n=1 next=5m00s pid=112
+  2023-11-15T22:14:56+0000 e=1700086496 SUP exit session=11 rc=0 kind=watch-request session_age=392 session_age_h=x was_up=1
+  2023-11-15T22:15:00+0000 e=1700086500 SUP up session=12 took=5s pid=113
+  2023-11-16T00:13:20+0000 e=1700093600 SUP planned-restart session=12 age=7100 limit=6600 limit_h=1h50m00s pid=113
+  2023-11-16T00:13:22+0000 e=1700093602 SUP exit session=12 rc=0 kind=planned session_age=7100 session_age_h=x was_up=1
+  2023-11-16T00:15:00+0000 e=1700093700 SUP up session=13 took=5s pid=114
+  2023-11-16T01:20:00+0000 e=1700097600 SUP fallback on proxy=bak addr=192.0.2.1:1080
+  2023-11-16T01:21:40+0000 e=1700097700 SUP fallback off reason=up proxy=bak dur=100 dur_h=1m40s
+  2023-11-16T01:21:41+0000 e=1700097701 SUP fallback unavailable want=auto
+  2023-11-16T01:23:20+0000 e=1700097800 MARK AUTOHEAL trigger x
+  2023-11-16T01:23:21+0000 e=1700097801 MARK AUTOHEAL result=ok
+  2023-11-16T01:25:04+0000 e=1700097904 SUP stop reason=requested sessions=14
+回落代理：启用 / 切换 1 次，累计使用 1m40s；回落代理全部不可用 1 次
+
+会话里程碑（最近 12 条，共 13）：
+  2023-11-15T03:15:00+0000 e=1700018100 SESSION age_mark=1h00m00s age=3601 pid=103 status=UP
+  2023-11-15T05:15:00+0000 e=1700025300 SESSION age_mark=1h00m00s age=3601 pid=104 status=UP
+  2023-11-15T07:15:00+0000 e=1700032500 SESSION age_mark=1h00m00s age=3601 pid=105 status=UP
+  2023-11-15T09:15:00+0000 e=1700039700 SESSION age_mark=1h00m00s age=3601 pid=106 status=UP
+  2023-11-15T11:15:00+0000 e=1700046900 SESSION age_mark=1h00m00s age=3601 pid=107 status=UP
+  2023-11-15T13:15:00+0000 e=1700054100 SESSION age_mark=1h00m00s age=3601 pid=108 status=UP
+  2023-11-15T15:15:00+0000 e=1700061300 SESSION age_mark=1h00m00s age=3601 pid=109 status=UP
+  2023-11-15T17:15:00+0000 e=1700068500 SESSION age_mark=1h00m00s age=3601 pid=110 status=UP
+  2023-11-15T19:15:00+0000 e=1700075700 SESSION age_mark=1h00m00s age=3601 pid=111 status=UP
+  2023-11-15T21:15:00+0000 e=1700082900 SESSION age_mark=1h00m00s age=3601 pid=112 status=UP
+  2023-11-15T23:15:00+0000 e=1700090100 SESSION age_mark=1h00m00s age=3601 pid=113 status=UP
+  2023-11-16T01:15:00+0000 e=1700097300 SESSION age_mark=1h00m00s age=3601 pid=114 status=UP
+
+openconnect 关键消息统计：
+  ESP 相关       13
+  会话被终止/过期 4
+  隧道建立     13
+
+字段变化（最近 15 条，共 13）：
+  2023-11-15T00:15:01+0000 e=1700007301 CHANGE OCPID:101->102 TUNIP:10.0.0.0->10.0.0.1
+  2023-11-15T02:15:01+0000 e=1700014501 CHANGE OCPID:102->103 TUNIP:10.0.0.1->10.0.0.2
+  2023-11-15T04:15:01+0000 e=1700021701 CHANGE OCPID:103->104 TUNIP:10.0.0.2->10.0.0.3
+  2023-11-15T06:15:01+0000 e=1700028901 CHANGE OCPID:104->105 TUNIP:10.0.0.3->10.0.0.4
+  2023-11-15T08:15:01+0000 e=1700036101 CHANGE OCPID:105->106 TUNIP:10.0.0.4->10.0.0.5
+  2023-11-15T10:15:01+0000 e=1700043301 CHANGE OCPID:106->107 TUNIP:10.0.0.5->10.0.0.6
+  2023-11-15T12:15:01+0000 e=1700050501 CHANGE OCPID:107->108 TUNIP:10.0.0.6->10.0.0.7
+  2023-11-15T14:15:01+0000 e=1700057701 CHANGE OCPID:108->109 TUNIP:10.0.0.7->10.0.0.8
+  2023-11-15T16:15:01+0000 e=1700064901 CHANGE OCPID:109->110 TUNIP:10.0.0.8->10.0.0.9
+  2023-11-15T18:15:01+0000 e=1700072101 CHANGE OCPID:110->111 TUNIP:10.0.0.9->10.0.0.10
+  2023-11-15T20:15:01+0000 e=1700079301 CHANGE OCPID:111->112 TUNIP:10.0.0.10->10.0.0.11
+  2023-11-15T22:15:01+0000 e=1700086501 CHANGE OCPID:112->113 TUNIP:10.0.0.11->10.0.0.12
+  2023-11-16T00:15:01+0000 e=1700093701 CHANGE OCPID:113->114 TUNIP:10.0.0.12->10.0.0.13
+
+人工标记（最近 10 条，共 7）：
+  2023-11-15T03:16:40+0000 e=1700018200 MARK note 1
+  2023-11-15T07:16:40+0000 e=1700032600 MARK note 3
+  2023-11-15T11:16:40+0000 e=1700047000 MARK note 5
+  2023-11-15T15:16:40+0000 e=1700061400 MARK note 7
+  2023-11-15T19:16:40+0000 e=1700075800 MARK note 9
+  2023-11-15T23:16:40+0000 e=1700090200 MARK note 11
+  2023-11-16T01:25:00+0000 e=1700097900 MARK ocm stop: 人工停止 by=root
+
+最近的现场快照：
+
+细查：grep -E 'STATUS|OC |CHANGE|INCIDENT' /var/log/oc-master/events.log | tail -n 50
+      less /var/log/oc-master/openconnect.log    zcat -f /var/log/oc-master/samples.log* | grep -v 'st=UP'

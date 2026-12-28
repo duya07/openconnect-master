@@ -195,7 +195,7 @@ ocm start [options]      Start with the saved settings; options affect this run 
     -P/--port N  --listen 127.0.0.1|0.0.0.0|IP,IP  --tls-only|--dtls  --fwd socat|iptables
     --kill-switch on|off|proxy  --fallback NAME|auto  --dns fast|system  --mtu N|auto  --oc-args "…"  --save  -i
 ocm stop | restart [options] | status [-v]
-ocm log report [days] | log tail | log snapshot [label] | log mark <text>
+ocm log report [days] [--full] | log tail | log snapshot [label] | log mark <text>
 ocm heal on|off|status
 ocm config list [-v] | get KEY | set KEY VALUE
 ocm accounts
@@ -237,10 +237,25 @@ Log directory `/var/log/oc-master/`:
 Everything is rotated by size and gzipped, the total is capped by `LOG_MAX_MB`, and writing samples is paused when free disk space drops below 400MB.
 
 ```bash
-ocm log report 7
+ocm log report 7          # conclusion first, then the latest 10 entries
+ocm log report 7 --full   # the full report
 ```
 
-Report example (excerpt):
+It starts with a conclusion:
+
+```text
+Last 7 days
+Now     : stopped (3h12m)
+Online  : 92.4% (time stopped not counted)
+Drops   : 4, longest 12m30s
+Reconn. : 15 (planned 9, other 6)
+Causes  : no internet 3; network drop 1
+Latest  : 12-27 14:03, lasted 12m30s
+Advice  : mostly logged in but no internet;
+          run ocm doctor first
+```
+
+"Reconn." counts how often openconnect exited and was reconnected; "Drops" says so when planned restarts are included. Lists that follow (excerpt):
 
 ```text
 Session end timeline (time since auth when leaving UP; ≈2h = 1h55m–2h05m):
@@ -430,6 +445,7 @@ ip netns exec ocm_vpn_space ss -lntp            # gost listens inside the netns
 - ✨ **New**: the listen scope accepts several addresses, e.g. `127.0.0.1,100.64.0.5`, and the proxy listens only on those local addresses. If one is not on this host yet the VPN connects anyway and it is added once it appears; lost `socat` processes or `iptables` rules are restored as well. With `iptables`, outside connections also work when the forward policy of the host is DROP
 - ✨ **New**: the proxy port in Netns mode accepts both SOCKS5 and HTTP with the same username and password, also while a fallback proxy is in use (requires gost v3)
 - ✨ **New**: the [Manage VPN Accounts] menu can edit accounts and set the default, marked with `★` in the list. When editing, Enter keeps a value; the password is neither shown nor passed in process arguments. **Menu numbers changed**: delete moved from 2 to 4, back from 3 to 0
+- ✨ **New**: `ocm log report` starts with a conclusion (time online, drops, reconnects, common causes, one piece of advice) and keeps only the latest 10 entries per list; `--full` prints the full report as before. A wrong argument shows the usage and returns 2
 - 🔧 **Fixed**: after a stop followed right away by a start, the duration on the status page kept counting from the previous session. It now counts from the new one
 - 🔧 **Changed**: fallback proxies need gost v3. With v2 installed, `ocm proxy test` and the pre-start check now say so instead of "gost cannot parse this proxy"
 - 🔒 **Security**: `iptables` forwarding rules left behind by an abnormal exit could not be removed once the state file was lost, so other machines might still reach the proxy after switching to "local only". Leftovers are now removed by target address on every start; rules of other programs are untouched
