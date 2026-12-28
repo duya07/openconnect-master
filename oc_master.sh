@@ -46,6 +46,7 @@ FB_STATE_FILE="${RUN_DIR}/fallback"          # 正在回落时存在：起始时
 FB_GOST_PID_FILE="${RUN_DIR}/fallback-gost.pid"
 FB_YAML="${RUN_DIR}/fallback-gost.yaml"      # 回落 gost 的配置（600，含代理密码；gost 启动后即删除）
 MAIN_YAML="${RUN_DIR}/main-gost.yaml"        # 主代理 gost 的配置（600，含 SOCKS5 密码；gost 启动后即删除）
+FAILSAFE_JOB="${RUN_DIR}/failsafe.job"   # 整机模式保底任务（at）的任务号（600）
 SESSION_LOG="${RUN_DIR}/oc-session.log"  # 当前这次 openconnect 的输出（判断退出原因用）
 LOG_DIR="/var/log/oc-master"
 EVENTS="${LOG_DIR}/events.log"
@@ -2304,6 +2305,12 @@ start_confirm() {
   done
 }
 
+# 撤掉保底任务并删掉记录；没有任务可撤时返回 1。保底任务自己执行 ocm stop 时也会走到这里：atrm 照样成功，任务照常跑完
+failsafe_cancel() {
+  local job; job=$(cat "$FAILSAFE_JOB" 2>/dev/null) || return 1
+  rm -f "$FAILSAFE_JOB"
+  [[ "$job" =~ ^[0-9]+$ ]] && atrm "$job" 2>/dev/null
+}
 cmd_start() { # $1=1 交互确认  $2=1 重启：确认和检查都通过后，才停掉正在运行的会话
   local interactive="${1:-0}" restart="${2:-0}" rc=0
   check_root
@@ -2324,15 +2331,16 @@ cmd_start() { # $1=1 交互确认  $2=1 重启：确认和检查都通过后，�
 
   # 默认全局模式：保底回滚（路由出错导致 SSH 失联时，3 分钟后自动 stop）
   local job="none"
+  failsafe_cancel || true   # 上次留下的任务会误停这次的会话
   if [ "${CFG[MODE]}" = default ]; then
     job=$(echo "$SCRIPT_PATH stop" | at now + 3 minutes 2>&1 | awk '/job/{print $2}' || true)
     [[ "${job:-}" =~ ^[0-9]+$ ]] || job="none"
-    if [ "$job" != none ]; then log_warn "已设保底任务（at Job $job）：3 分钟内未确认成功将自动停止。"; else log_warn "未能排上保底任务（at/atd 不可用）。"; fi
+    if [ "$job" != none ]; then ( umask 077; echo "$job" > "$FAILSAFE_JOB" ); log_warn "已设保底任务（at Job $job）：3 分钟内未确认成功将自动停止。"; else log_warn "未能排上保底任务（at/atd 不可用）。"; fi
   fi
 
   log_info "交给 systemd 启动（${SVC_MAIN}）..."
   systemctl reset-failed "$SVC_MAIN" >/dev/null 2>&1 || true
-  systemctl start "$SVC_MAIN" || { log_err "systemctl start 失败：journalctl -u $SVC_MAIN -n 50"; return 1; }
+  systemctl start "$SVC_MAIN" || { failsafe_cancel || true; log_err "systemctl start 失败：journalctl -u $SVC_MAIN -n 50"; return 1; }
   start_follow || rc=$?
   sep
   case $rc in
@@ -2345,12 +2353,12 @@ cmd_start() { # $1=1 交互确认  $2=1 重启：确认和检查都通过后，�
          [ "$job" = none ] || log_warn "保底任务保留：到时会自动停止 VPN。"
          ev "MARK ocm start result=no-egress probe=$EG_KIND:$EG_CODE"; return 4
        fi
-       [ "$job" != none ] && atrm "$job" 2>/dev/null && log "连接稳定，已取消保底任务"
+       failsafe_cancel && log "连接稳定，已取消保底任务"
        start_result; return 0 ;;
     2) log_warn "${START_TIMEOUT} 秒内还没连上，后台仍在按退避策略重试。查看：ocm status / ocm log tail；放弃：ocm stop"
        [ "$job" = none ] || log_warn "保底任务保留：到时会自动停止 VPN。"; return 1 ;;
     *) log_err "启动失败（$(get_phase)）。完整输出：$LAUNCH_LOG"
-       [ "$job" != none ] && atrm "$job" 2>/dev/null; return 1 ;;
+       failsafe_cancel || true; return 1 ;;
   esac
 }
 
@@ -2413,6 +2421,8 @@ cmd_stop() {
     _teardown_session
   fi
   rm -f "$RESTART_REQ"
+  # 放在停完之后，并确认真的停了：没停掉时保底任务要留着
+  svc_active || is_vpn_running || failsafe_cancel || true
   log "VPN 已停止。"
 }
 stop_vpn() { cmd_stop; }   # 兼容旧调用名（卸载流程等）

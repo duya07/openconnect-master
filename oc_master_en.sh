@@ -46,6 +46,7 @@ FB_STATE_FILE="${RUN_DIR}/fallback"          # exists while falling back: start-
 FB_GOST_PID_FILE="${RUN_DIR}/fallback-gost.pid"
 FB_YAML="${RUN_DIR}/fallback-gost.yaml"      # config of the fallback gost (600, contains proxy passwords; deleted as soon as gost has started)
 MAIN_YAML="${RUN_DIR}/main-gost.yaml"        # config of the main gost (600, contains the SOCKS5 password; deleted once gost has started)
+FAILSAFE_JOB="${RUN_DIR}/failsafe.job"   # number of the Default mode failsafe job (at) (600)
 SESSION_LOG="${RUN_DIR}/oc-session.log"  # output of the current openconnect run (used to classify the exit reason)
 LOG_DIR="/var/log/oc-master"
 EVENTS="${LOG_DIR}/events.log"
@@ -2304,6 +2305,12 @@ start_confirm() {
   done
 }
 
+# Remove the failsafe job and its record; returns 1 if there is none. The job itself gets here too when it runs ocm stop: atrm still succeeds and the job runs to the end
+failsafe_cancel() {
+  local job; job=$(cat "$FAILSAFE_JOB" 2>/dev/null) || return 1
+  rm -f "$FAILSAFE_JOB"
+  [[ "$job" =~ ^[0-9]+$ ]] && atrm "$job" 2>/dev/null
+}
 cmd_start() { # $1=1 interactive confirmation  $2=1 restart: the running session is stopped only after confirmation and checks have passed
   local interactive="${1:-0}" restart="${2:-0}" rc=0
   check_root
@@ -2324,15 +2331,16 @@ cmd_start() { # $1=1 interactive confirmation  $2=1 restart: the running session
 
   # Default global mode: fallback rollback (if broken routes cut off SSH, stop automatically after 3 minutes)
   local job="none"
+  failsafe_cancel || true   # a job left over from last time would stop this new session
   if [ "${CFG[MODE]}" = default ]; then
     job=$(echo "$SCRIPT_PATH stop" | at now + 3 minutes 2>&1 | awk '/job/{print $2}' || true)
     [[ "${job:-}" =~ ^[0-9]+$ ]] || job="none"
-    if [ "$job" != none ]; then log_warn "Fallback job scheduled (at Job $job): stops automatically unless success is confirmed within 3 minutes."; else log_warn "Could not schedule the fallback job (at/atd unavailable)."; fi
+    if [ "$job" != none ]; then ( umask 077; echo "$job" > "$FAILSAFE_JOB" ); log_warn "Fallback job scheduled (at Job $job): stops automatically unless success is confirmed within 3 minutes."; else log_warn "Could not schedule the fallback job (at/atd unavailable)."; fi
   fi
 
   log_info "Handing over to systemd to start (${SVC_MAIN})..."
   systemctl reset-failed "$SVC_MAIN" >/dev/null 2>&1 || true
-  systemctl start "$SVC_MAIN" || { log_err "systemctl start failed: journalctl -u $SVC_MAIN -n 50"; return 1; }
+  systemctl start "$SVC_MAIN" || { failsafe_cancel || true; log_err "systemctl start failed: journalctl -u $SVC_MAIN -n 50"; return 1; }
   start_follow || rc=$?
   sep
   case $rc in
@@ -2345,12 +2353,12 @@ cmd_start() { # $1=1 interactive confirmation  $2=1 restart: the running session
          [ "$job" = none ] || log_warn "The failsafe job stays in place: it will stop the VPN automatically."
          ev "MARK ocm start result=no-egress probe=$EG_KIND:$EG_CODE"; return 4
        fi
-       [ "$job" != none ] && atrm "$job" 2>/dev/null && log "Connection is stable, fallback job cancelled"
+       failsafe_cancel && log "Connection is stable, fallback job cancelled"
        start_result; return 0 ;;
     2) log_warn "Not connected within ${START_TIMEOUT} seconds; still retrying with backoff in the background. Check: ocm status / ocm log tail; give up: ocm stop"
        [ "$job" = none ] || log_warn "The failsafe job stays in place: it will stop the VPN automatically."; return 1 ;;
     *) log_err "Start failed ($(get_phase)). Full output: $LAUNCH_LOG"
-       [ "$job" != none ] && atrm "$job" 2>/dev/null; return 1 ;;
+       failsafe_cancel || true; return 1 ;;
   esac
 }
 
@@ -2413,6 +2421,8 @@ cmd_stop() {
     _teardown_session
   fi
   rm -f "$RESTART_REQ"
+  # Only after stopping, and only if it really stopped: otherwise the failsafe job has to stay
+  svc_active || is_vpn_running || failsafe_cancel || true
   log "VPN stopped."
 }
 stop_vpn() { cmd_stop; }   # compatibility with the old call name (uninstall flow etc.)
