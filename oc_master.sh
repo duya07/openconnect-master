@@ -390,7 +390,8 @@ _curl_socks() {
   # curl 会对代理 URL 里的用户名密码做一次解码，所以先编码
   if [ -n "$u" ]; then u="$(_pct_enc "$u"):$(_pct_enc "$p")@"; fi
   url=${url//\\/\\\\}; url=${url//\"/\\\"}
-  { [ -z "$at" ] || printf 'proxy = "socks5h://%s%s"\n' "$u" "$at"; printf 'url = "%s"\n' "$url"; } | "$CURL_CMD" -K - "$@"
+  { [ -z "$at" ] || printf 'proxy = "socks5h://%s%s"\n' "$u" "$at"; printf 'url = "%s"\n' "$url"; } |
+    if [ -n "${CURL_NS:-}" ]; then "$IP_CMD" netns exec "$NETNS_NAME" "$CURL_CMD" -K - "$@"; else "$CURL_CMD" -K - "$@"; fi
 }
 
 # 判断 netns 模式的 VPN 是否真的可用——判据是"netns 内的实际出口 ≠ 本机出口"，
@@ -456,6 +457,17 @@ egress_probe() {
   done
   return 1
 }
+# 看 VPN 本身通不通，参数同 egress_probe。回落代理接通时，从宿主连代理端口会被转到回落代理，测到的是别人的出口；
+# 这时改在 netns 里直接连主代理：不经过 PREROUTING，走的一定是隧道。测的途中才接通的，成功不算数，重测一次
+vpn_probe() {
+  if [ -z "$2" ] || [ ! -f "$FB_STATE_FILE" ]; then
+    egress_probe "$@" || return 1
+    [ -n "$2" ] && [ -f "$FB_STATE_FILE" ] || return 0
+  fi
+  vprobe "$1" "${2##*:}" "${@:3}"
+}
+# 在 netns 里经主代理访问一次，测到的是 VPN 本身。$1=public|extra $2=代理端口，其余同 egress_probe
+vprobe() { local CURL_NS=1; egress_probe "$1" "$VETH_NS_IP:$2" "${@:3}"; }
 
 # --- IPv6 连通性测试 ---
 test_netns_ipv6() {
@@ -2563,17 +2575,18 @@ start_probe() {
   for gap in 0 5 8; do
     while [ "$(now_s)" -lt $((last + gap)) ]; do sleep 1; done
     last=$(now_s)
-    if egress_probe "$EG_KIND" "$at" "$su" "$sp" 5 $((t0 + 25)); then return 0; fi
+    if vpn_probe "$EG_KIND" "$at" "$su" "$sp" 5 $((t0 + 25)); then return 0; fi
   done
   return 1
 }
 
 start_result() {
-  local eg="" su="" sp="" more=""; state_listen
+  local eg="" su="" sp="" more="" at CURL_NS=""; state_listen
   case "${CFG[MODE]}" in
     netns|ocproxy)
       if [ "${CFG[MODE]}" = netns ]; then su=${CFG[SOCKS_USER]}; sp=${CFG[SOCKS_PASS]}; fi
-      if [ "$EG_KIND" = public ]; then eg=$(_pub_ip -4 "$(probe_addr "$L_UP"):${CFG[SOCKS_PORT]}" "$su" "$sp" 2>/dev/null || echo "查询失败"); more="  VPN 出口 ${eg}"; fi
+      at=$(probe_addr "$L_UP"); if [ -f "$FB_STATE_FILE" ]; then at=$VETH_NS_IP; CURL_NS=1; fi
+      if [ "$EG_KIND" = public ]; then eg=$(_pub_ip -4 "$at:${CFG[SOCKS_PORT]}" "$su" "$sp" 2>/dev/null || echo "查询失败"); more="  VPN 出口 ${eg}"; fi
       if [ -n "$L_UP" ]; then log "VPN 已连接：${L_PROTO} $(fmt_listen "$L_UP" "${CFG[SOCKS_PORT]}")${EG_CODE:+  探针 ${EG_CODE}}${more}"; [ -z "$L_MISS" ] || echo "   $(listen_note)"
       else log "VPN 已连接，但$(listen_note)"; fi
       case ",$L_UP," in *,127.0.0.1,*|*,0.0.0.0,*) log_info "从自己电脑使用：ssh -N -L ${CFG[SOCKS_PORT]}:127.0.0.1:${CFG[SOCKS_PORT]} <你的VPS>，再把浏览器代理设为 SOCKS5 127.0.0.1:${CFG[SOCKS_PORT]}" ;; esac
@@ -2854,11 +2867,11 @@ sample() {
   # 出口检查。不检查（none）时既不判断、也不发请求；公网检查时，额外探测 URL 照旧只记录
   S_CHK=$(egress_kind "$ST_MODE" "$S_DEFTUN"); S_EGOK="-"
   if [ "$S_OCPID" != "-" ] && [ "$S_CHK" != none ] && { [ -n "$proxy" ] || [ "$ST_MODE" = default ]; }; then
-    if egress_probe "$S_CHK" "$proxy" "$ST_USER" "$ST_PASS" 8; then S_EGOK=1; else S_EGOK=0; fi
+    if vpn_probe "$S_CHK" "$proxy" "$ST_USER" "$ST_PASS" 8; then S_EGOK=1; else S_EGOK=0; fi
     if [ "$S_CHK" = extra ]; then S_XPROBE=$EG_CODE
     else
       S_SOCKS=$EG_CODE; S_SOCKSMS=$EG_MS
-      if [ -n "$proxy" ] && [ -n "$EXTRA_PROBE_URL" ]; then S_XPROBE=$(_curl_socks "$proxy" "$ST_USER" "$ST_PASS" -s -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 12 "$EXTRA_PROBE_URL" 2>/dev/null); S_XPROBE=${S_XPROBE:-000}; fi
+      if [ -n "$proxy" ] && [ -n "$EXTRA_PROBE_URL" ] && [ ! -f "$FB_STATE_FILE" ]; then S_XPROBE=$(_curl_socks "$proxy" "$ST_USER" "$ST_PASS" -s -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 12 "$EXTRA_PROBE_URL" 2>/dev/null); S_XPROBE=${S_XPROBE:-000}; fi
     fi
   fi
 
@@ -2901,8 +2914,8 @@ sample() {
 
   # --- 出口 IP（低频）：经 SOCKS 的出口 vs 宿主出口；相同 = 代理没走 VPN ---
   S_EG="-"; S_NSDNS="-"
-  # ocproxy 没有直连宿主的路径，S_DEFTUN 恒为 0：只记录出口、有意不判 FALLBACK
-  if [ -n "$proxy" ] && { [ "$S_CHK" = public ] || { [ "$S_CHK" = extra ] && [ $S_DEFTUN = 1 ]; }; } && { [ $((TICK % EGRESS_EVERY)) -eq 1 ] || [ "${FORCE_EGRESS:-0}" = 1 ]; }; then
+  # ocproxy 没有直连宿主的路径，S_DEFTUN 恒为 0：只记录出口、有意不判 FALLBACK。回落代理接通时测到的不是 VPN 的出口，不测也不判
+  if [ -n "$proxy" ] && [ ! -f "$FB_STATE_FILE" ] && { [ "$S_CHK" = public ] || { [ "$S_CHK" = extra ] && [ $S_DEFTUN = 1 ]; }; } && { [ $((TICK % EGRESS_EVERY)) -eq 1 ] || [ "${FORCE_EGRESS:-0}" = 1 ]; }; then
     if [ "$HOST_EG" = "-" ] || [ $((S_E - HOST_EG_AT)) -ge "$HOST_EGRESS_TTL" ]; then
       local h; h=$(curl -4 -s --max-time 6 https://api.ipify.org 2>/dev/null || true)
       [ -z "$h" ] && h=$(curl -4 -s --max-time 6 https://ifconfig.me/ip 2>/dev/null || true)
@@ -2918,7 +2931,7 @@ sample() {
       if timeout 5 ip netns exec "$NETNS_NAME" getent ahostsv4 www.gstatic.com >/dev/null 2>&1; then S_NSDNS=ok; else S_NSDNS=FAIL; fi
     fi
   fi
-  if [ -z "$proxy" ] || [ "$S_CHK" = none ] || [ $S_DEFTUN = 0 ]; then FALLBACK=0; fi
+  if [ -z "$proxy" ] || [ "$S_CHK" = none ] || [ $S_DEFTUN = 0 ] || [ -f "$FB_STATE_FILE" ]; then FALLBACK=0; fi
   S_FB="-"
   if [ -r "$FB_STATE_FILE" ]; then local _fa _fn; read -r _ _fa _fn < "$FB_STATE_FILE"; S_FB="${_fn// /_}@${_fa}"; fi
 
@@ -3853,7 +3866,7 @@ _doc_vpn() {
     return 0
   fi
   [ "$ST_MODE" = default ] || at="$(probe_addr "$L_UP"):$ST_PORT"
-  if egress_probe "$kind" "$at" "$ST_USER" "$ST_PASS" 5 $(($(now_s) + 9)); then
+  if vpn_probe "$kind" "$at" "$ST_USER" "$ST_PASS" 5 $(($(now_s) + 9)); then
     if [ "$kind" = extra ]; then _doc O "VPN：已连接，附加探测地址能访问"; else _doc O "VPN：已连接，能访问公网"; fi
     return 0
   fi

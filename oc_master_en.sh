@@ -390,7 +390,8 @@ _curl_socks() {
   # curl decodes the credentials in a proxy URL once, so encode them first
   if [ -n "$u" ]; then u="$(_pct_enc "$u"):$(_pct_enc "$p")@"; fi
   url=${url//\\/\\\\}; url=${url//\"/\\\"}
-  { [ -z "$at" ] || printf 'proxy = "socks5h://%s%s"\n' "$u" "$at"; printf 'url = "%s"\n' "$url"; } | "$CURL_CMD" -K - "$@"
+  { [ -z "$at" ] || printf 'proxy = "socks5h://%s%s"\n' "$u" "$at"; printf 'url = "%s"\n' "$url"; } |
+    if [ -n "${CURL_NS:-}" ]; then "$IP_CMD" netns exec "$NETNS_NAME" "$CURL_CMD" -K - "$@"; else "$CURL_CMD" -K - "$@"; fi
 }
 
 # Decide whether the netns-mode VPN actually works - the criterion is "the real egress inside netns != the host's egress",
@@ -456,6 +457,17 @@ egress_probe() {
   done
   return 1
 }
+# Does the VPN itself work? Same arguments as egress_probe. While a fallback proxy is in use, the host-side port is redirected to it and would show its egress;
+# connect to the main proxy from inside the netns instead: no PREROUTING there, so it always takes the tunnel. If the fallback came up during the test, a success does not count and is tested again
+vpn_probe() {
+  if [ -z "$2" ] || [ ! -f "$FB_STATE_FILE" ]; then
+    egress_probe "$@" || return 1
+    [ -n "$2" ] && [ -f "$FB_STATE_FILE" ] || return 0
+  fi
+  vprobe "$1" "${2##*:}" "${@:3}"
+}
+# One request through the main proxy from inside the netns: this measures the VPN itself. $1=public|extra $2=proxy port, the rest as in egress_probe
+vprobe() { local CURL_NS=1; egress_probe "$1" "$VETH_NS_IP:$2" "${@:3}"; }
 
 # --- IPv6 connectivity test ---
 test_netns_ipv6() {
@@ -2563,17 +2575,18 @@ start_probe() {
   for gap in 0 5 8; do
     while [ "$(now_s)" -lt $((last + gap)) ]; do sleep 1; done
     last=$(now_s)
-    if egress_probe "$EG_KIND" "$at" "$su" "$sp" 5 $((t0 + 25)); then return 0; fi
+    if vpn_probe "$EG_KIND" "$at" "$su" "$sp" 5 $((t0 + 25)); then return 0; fi
   done
   return 1
 }
 
 start_result() {
-  local eg="" su="" sp="" more=""; state_listen
+  local eg="" su="" sp="" more="" at CURL_NS=""; state_listen
   case "${CFG[MODE]}" in
     netns|ocproxy)
       if [ "${CFG[MODE]}" = netns ]; then su=${CFG[SOCKS_USER]}; sp=${CFG[SOCKS_PASS]}; fi
-      if [ "$EG_KIND" = public ]; then eg=$(_pub_ip -4 "$(probe_addr "$L_UP"):${CFG[SOCKS_PORT]}" "$su" "$sp" 2>/dev/null || echo "lookup-failed"); more="  VPN egress ${eg}"; fi
+      at=$(probe_addr "$L_UP"); if [ -f "$FB_STATE_FILE" ]; then at=$VETH_NS_IP; CURL_NS=1; fi
+      if [ "$EG_KIND" = public ]; then eg=$(_pub_ip -4 "$at:${CFG[SOCKS_PORT]}" "$su" "$sp" 2>/dev/null || echo "lookup-failed"); more="  VPN egress ${eg}"; fi
       if [ -n "$L_UP" ]; then log "VPN connected: ${L_PROTO} $(fmt_listen "$L_UP" "${CFG[SOCKS_PORT]}")${EG_CODE:+  probe ${EG_CODE}}${more}"; [ -z "$L_MISS" ] || echo "   $(listen_note)"
       else log "VPN connected, but $(listen_note)"; fi
       case ",$L_UP," in *,127.0.0.1,*|*,0.0.0.0,*) log_info "To use from your own computer: ssh -N -L ${CFG[SOCKS_PORT]}:127.0.0.1:${CFG[SOCKS_PORT]} <your-VPS>, then set the browser proxy to SOCKS5 127.0.0.1:${CFG[SOCKS_PORT]}" ;; esac
@@ -2854,11 +2867,11 @@ sample() {
   # Egress check. With none, nothing is judged and no request is sent; with the public check, the extra probe URL is still only recorded
   S_CHK=$(egress_kind "$ST_MODE" "$S_DEFTUN"); S_EGOK="-"
   if [ "$S_OCPID" != "-" ] && [ "$S_CHK" != none ] && { [ -n "$proxy" ] || [ "$ST_MODE" = default ]; }; then
-    if egress_probe "$S_CHK" "$proxy" "$ST_USER" "$ST_PASS" 8; then S_EGOK=1; else S_EGOK=0; fi
+    if vpn_probe "$S_CHK" "$proxy" "$ST_USER" "$ST_PASS" 8; then S_EGOK=1; else S_EGOK=0; fi
     if [ "$S_CHK" = extra ]; then S_XPROBE=$EG_CODE
     else
       S_SOCKS=$EG_CODE; S_SOCKSMS=$EG_MS
-      if [ -n "$proxy" ] && [ -n "$EXTRA_PROBE_URL" ]; then S_XPROBE=$(_curl_socks "$proxy" "$ST_USER" "$ST_PASS" -s -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 12 "$EXTRA_PROBE_URL" 2>/dev/null); S_XPROBE=${S_XPROBE:-000}; fi
+      if [ -n "$proxy" ] && [ -n "$EXTRA_PROBE_URL" ] && [ ! -f "$FB_STATE_FILE" ]; then S_XPROBE=$(_curl_socks "$proxy" "$ST_USER" "$ST_PASS" -s -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 12 "$EXTRA_PROBE_URL" 2>/dev/null); S_XPROBE=${S_XPROBE:-000}; fi
     fi
   fi
 
@@ -2901,8 +2914,8 @@ sample() {
 
   # --- Egress IP (low frequency): egress via SOCKS vs host egress; identical = the proxy is not going through the VPN ---
   S_EG="-"; S_NSDNS="-"
-  # ocproxy has no path straight to the host and S_DEFTUN is always 0: the egress is only recorded, FALLBACK is deliberately not judged
-  if [ -n "$proxy" ] && { [ "$S_CHK" = public ] || { [ "$S_CHK" = extra ] && [ $S_DEFTUN = 1 ]; }; } && { [ $((TICK % EGRESS_EVERY)) -eq 1 ] || [ "${FORCE_EGRESS:-0}" = 1 ]; }; then
+  # ocproxy has no path straight to the host and S_DEFTUN is always 0: the egress is only recorded, FALLBACK is deliberately not judged. While a fallback proxy is in use its egress would be measured, so it is skipped
+  if [ -n "$proxy" ] && [ ! -f "$FB_STATE_FILE" ] && { [ "$S_CHK" = public ] || { [ "$S_CHK" = extra ] && [ $S_DEFTUN = 1 ]; }; } && { [ $((TICK % EGRESS_EVERY)) -eq 1 ] || [ "${FORCE_EGRESS:-0}" = 1 ]; }; then
     if [ "$HOST_EG" = "-" ] || [ $((S_E - HOST_EG_AT)) -ge "$HOST_EGRESS_TTL" ]; then
       local h; h=$(curl -4 -s --max-time 6 https://api.ipify.org 2>/dev/null || true)
       [ -z "$h" ] && h=$(curl -4 -s --max-time 6 https://ifconfig.me/ip 2>/dev/null || true)
@@ -2918,7 +2931,7 @@ sample() {
       if timeout 5 ip netns exec "$NETNS_NAME" getent ahostsv4 www.gstatic.com >/dev/null 2>&1; then S_NSDNS=ok; else S_NSDNS=FAIL; fi
     fi
   fi
-  if [ -z "$proxy" ] || [ "$S_CHK" = none ] || [ $S_DEFTUN = 0 ]; then FALLBACK=0; fi
+  if [ -z "$proxy" ] || [ "$S_CHK" = none ] || [ $S_DEFTUN = 0 ] || [ -f "$FB_STATE_FILE" ]; then FALLBACK=0; fi
   S_FB="-"
   if [ -r "$FB_STATE_FILE" ]; then local _fa _fn; read -r _ _fa _fn < "$FB_STATE_FILE"; S_FB="${_fn// /_}@${_fa}"; fi
 
@@ -3853,7 +3866,7 @@ _doc_vpn() {
     return 0
   fi
   [ "$ST_MODE" = default ] || at="$(probe_addr "$L_UP"):$ST_PORT"
-  if egress_probe "$kind" "$at" "$ST_USER" "$ST_PASS" 5 $(($(now_s) + 9)); then
+  if vpn_probe "$kind" "$at" "$ST_USER" "$ST_PASS" 5 $(($(now_s) + 9)); then
     if [ "$kind" = extra ]; then _doc O "VPN: connected, the extra URL works"; else _doc O "VPN: connected, internet works"; fi
     return 0
   fi

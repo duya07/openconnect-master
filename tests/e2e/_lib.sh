@@ -5,7 +5,7 @@
 . "$TESTS/lib/assert.sh"
 GW="$RUN-$SLOT-gw"; CL="$RUN-$SLOT-cl"
 GW_IP="$SUBNET3.$((10+SLOT))"; INET_IP="$SUBNET3.$((60+SLOT))"; CL_IP="$SUBNET3.$((110+SLOT))"
-# shellcheck disable=SC2034  # 只有 b14 使用
+# shellcheck disable=SC2034  # b14：网关的新地址；其它：回落代理的地址
 GW_IP2="$SUBNET3.$((210+SLOT))"
 EV=/var/log/oc-master/events.log
 # shellcheck disable=SC2034  # 各用例使用
@@ -62,6 +62,13 @@ gw_restart() { gw 'pkill -9 -x ocserv; pkill -9 ocserv; true'; }
 # 经代理访问，返回对端看到的来访地址；经 VPN 时应是 10.77.0.x
 via_proxy() { cl "curl -s --max-time 8 -x socks5h://127.0.0.1:8585 http://${1:-www.example.com}/" 2>/dev/null; }
 proxy_via_vpn() { [[ "$(via_proxy "${1:-}")" == 10.77.0.* ]]; }
+# 回落代理：监听在 GW_IP2（和"公网"、网关都不同的地址）。同一端口再调用一次就是重新开起来
+fb_proxy() { gw "ip addr add $GW_IP2/32 dev lo 2>/dev/null; gost -L socks5://$GW_IP2:$1 >/dev/null 2>&1 & sleep 1; kill -0 \$!" || error "网关上的回落代理起不来"; }
+fb_proxy_off() { gw "pkill -f 'gost -L socks5://$GW_IP2:$1'"; }
+proxies() { printf '%s\n' "$@" | docker exec -i "$CL" bash -c 'cat > /etc/oc-master/proxies.conf; chmod 600 /etc/oc-master/proxies.conf'; }
+cl_lib() { cl 'sed "\$d" /opt/ocm/oc_master.sh > /opt/ocm/lib.sh'; }
+# 隧道里连不上公网，DNS 和网关照常
+no_public() { gw "iptables -I INPUT -i vpns+ -d $INET_IP -p tcp --dport 80 -j DROP; iptables -I INPUT -i vpns+ -d 1.1.1.1 -j DROP"; }
 evidence() { # 失败时附上关键日志
   local l
   while IFS= read -r l; do note "$l"; done < <(cl "echo \"phase=\$(cat /run/oc-master/phase 2>/dev/null)  supervisor=\$(systemctl is-active ocm.service)\"
