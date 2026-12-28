@@ -512,7 +512,7 @@ _check_port_free() { local port="$1"; ensure_cmd_ss || true; if command -v ss &>
 _port_usable() {
   if { svc_active || is_vpn_running; } && [ "$(sed -n 's/^SOCKS_PORT=//p' "$STATE_FILE" 2>/dev/null)" = "$1" ]; then
     local p; for p in $(ss -Hlntp "sport = :$1" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); do
-      case "$(cat "/proc/$p/comm" 2>/dev/null)" in ""|ocproxy) ;; *) grep -qE "^$p( |\$)" "$SOCAT_PID_FILE" "$SOCAT_PID_FILE_V6" 2>/dev/null || return 1 ;; esac
+      case "$(cat "/proc/$p/comm" 2>/dev/null)" in ""|ocproxy) ;; *) { _is_socat "$p" && grep -qE "^$p( |\$)" "$SOCAT_PID_FILE" "$SOCAT_PID_FILE_V6" 2>/dev/null; } || return 1 ;; esac
     done; return 0
   fi
   _check_port_free "$1"
@@ -1462,7 +1462,8 @@ _fwd_teardown() {
 
 # --- Backend 1: socat (process-level relay, default and preferred) ---
 # One process per address, plus an IPv6 one for 0.0.0.0 (its address is recorded as ::). Each PID file line is "PID address"; older versions had only a PID
-_is_socat() { local c=""; [[ "$1" =~ ^[0-9]+$ ]] && { read -r c < "/proc/$1/comm"; } 2>/dev/null && [ "$c" = socat ]; }
+# Is this a socat started by this program: also check the forwarding target on its command line, as the PID may have been reused by somebody else's socat
+_is_socat() { local c=""; [[ "$1" =~ ^[0-9]+$ ]] && { read -r c < "/proc/$1/comm"; } 2>/dev/null && [ "$c" = socat ] && grep -qaF "TCP4:${VETH_NS_IP}:" "/proc/$1/cmdline" 2>/dev/null; }
 _fwd_sync_socat() {
   local port="$1" p a; local -A run=() want=(); local -a new=(); shift
   for a in "$@"; do want[$a]=1; if [ "$a" = 0.0.0.0 ] && [ -e /proc/net/if_inet6 ]; then want[::]=1; fi; done

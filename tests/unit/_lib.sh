@@ -46,7 +46,7 @@ fake_session() { # 账户序号 端口
   stub_systemctl; touch /tmp/svc-active
   mkdir -p /opt/fake; cp "$(readlink -f "$(command -v sleep)")" /opt/fake/openconnect
   /opt/fake/openconnect 600 & FAKE_OC=$!
-  socat "TCP4-LISTEN:$2,bind=127.0.0.1,fork,reuseaddr" TCP4:127.0.0.1:9 >/dev/null 2>&1 & FAKE_SOCAT=$!
+  socat "TCP4-LISTEN:$2,bind=127.0.0.1,fork,reuseaddr" "TCP4:192.168.200.2:$2" >/dev/null 2>&1 & FAKE_SOCAT=$!
   echo "$FAKE_OC" > /run/oc_manager.pid; echo "$FAKE_SOCAT" > /run/oc_socat.pid
   printf 'MODE=netns\nACCOUNT_INDEX=%s\nVPN_PROTOCOL=anyconnect\nSOCKS_PORT=%s\nLISTEN_ADDR=127.0.0.1\nFORWARDER=socat\nKILL_SWITCH=on\n' "$(($1-1))" "$2" > /run/oc_manager.state
   echo "up $(date +%s)" > /run/oc-master/phase; sleep 1
