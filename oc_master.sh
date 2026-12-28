@@ -843,7 +843,7 @@ IPv6 且你要经代理走 IPv6 时才需要；全局开启可能让宿主不再
 这是第 1 次的等待。还是不通就越等越久：5、15、30、60 分钟，之后每小时一次；期间隧道保持在线，恢复了能立刻发现。";;
     EGRESS_CHECK) echo "VPN 登录成功不等于能上网。这里决定怎么确认出口正常，不正常时按「隧道不通多久后软重连」处理。
 自动判断：VPN 接管全部流量时访问公网测试地址；只接管部分网段时，填了「额外探测 URL」就用它，没填就不检查。
-只看附加探测地址：用「额外探测 URL」判断通不通，返回 2xx / 3xx 算正常；没填等于不检查。VPN 接管全部流量时，仍会核对出口 IP，发现代理没走 VPN 就重连。
+只看附加探测地址：用「额外探测 URL」判断通不通，返回 2xx / 3xx 算正常；没填等于不检查。netns 模式下，VPN 接管全部流量时，仍会核对出口 IP，发现代理没走 VPN 就重连。
 不检查：只看进程、网卡和代理在不在。";;
     SESSION_RESTART) echo "会话满这个时长就主动重连一次：openconnect 先正常登出，约 1–2 秒后重新登录，代理中断几秒。
 用途：服务器有固定会话时长（例如 2 小时就踢）时，赶在被踢之前、在自己定的时间点重连。
@@ -3549,9 +3549,10 @@ OpenConnect Master Manager v${VERSION}
   config list [-v]         列出全部设置（-v 附说明）
   config get KEY           读取一项
   config set KEY VALUE     修改一项（SOCKS5 认证用 SOCKS_USER / SOCKS_PASS）
+                           SOCKS_PASS 建议在菜单「设置」里填：写在命令行会留在 shell 历史里
   accounts                 列出账户（不显示密码）
   proxy list               列出回落代理（不显示密码）
-  proxy add ['一行']       添加回落代理：不带参数逐项提问；带参数按文件格式（竖线或 URL 写法）
+  proxy add ['一行']       添加回落代理：不带参数逐项提问（推荐，密码不进 shell 历史）；带参数按文件格式（竖线或 URL 写法）
   proxy del 序号|名称      删除回落代理
   proxy test [序号|名称]   从本机经代理访问一次，显示出口 IP（不带参数测全部）
   proxy format             回落代理文件的格式说明
@@ -3567,7 +3568,7 @@ OpenConnect Master Manager v${VERSION}
   ocm log report 7
   ocm config set DEGRADED_WAIT 60
   ocm config set SESSION_RESTART 110m     # 会话满 110 分钟主动重连（赶在 2 小时上限之前）
-  ocm proxy add '香港备用|socks5|203.0.113.20|1080|user|pass' && ocm config set KILL_SWITCH proxy
+  ocm proxy add && ocm config set KILL_SWITCH proxy
 EOF
 }
 

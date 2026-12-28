@@ -146,7 +146,7 @@ ssh -N -L 8585:127.0.0.1:8585 root@你的VPS
 | 连接 | 附加参数 `OC_EXTRA` | 自由文本 | 原样追加给 openconnect，例如 `--useragent=…`。带密钥的参数（如 `--token-secret`）会出现在进程参数里，请写进 600 权限的文件（每行一个，不带开头的 `--`，如 `token-secret=base32:密钥`），再填 `--config=文件路径` |
 | 代理 | SOCKS5 端口 `SOCKS_PORT` | 数字 | netns / ocproxy 模式 |
 | 代理 | 监听范围 `LISTEN` | `127.0.0.1` / `0.0.0.0` | 对外开放时务必设置认证 |
-| 代理 | SOCKS5 认证 `SOCKS_USER`/`SOCKS_PASS` | — | 仅 netns 模式 |
+| 代理 | SOCKS5 认证 `SOCKS_USER`/`SOCKS_PASS` | — | 仅 netns 模式。密码建议在菜单「设置」里填，用 `ocm config set` 写在命令行会留在 shell 历史里 |
 | 代理 | 端口转发方式 `FORWARDER` | `socat` / `iptables` | socat 有 IPv4+IPv6 入口；iptables 仅 IPv4 入口 |
 | 安全 | 断线保护 `KILL_SWITCH` | `off` / `on` / `proxy` | `on`：VPN 不通时代理直接失败，绝不改走 VPS 出口；`proxy`：改走[回落代理](#fallback-proxy)，都不通则同 `on`（仅 netns） |
 | 安全 | 回落代理选择 `FALLBACK_PROXY` | `auto` / 显示名 | `auto`：按列表顺序用第一个能连上的；显示名：只用它 |
@@ -157,7 +157,7 @@ ssh -N -L 8585:127.0.0.1:8585 root@你的VPS
 | 守护 | 每小时最多重连 `MAX_PER_HOUR` | 数字 | 防止异常时疯狂重试 |
 | 守护 | 认证失败暂停阈值 `AUTH_FAIL_PAUSE` | 数字 | 连续认证失败达到此数即暂停（首次启动就失败会立即停止） |
 | 守护 | 软重连等待 `DEGRADED_WAIT` | 30 / 60 / 90 / 180 秒 | 进程在但代理持续不通多久后第一次主动重连；还是不通则隔 5、15、30、60 分钟再试，之后每小时一次，不占 `MAX_PER_HOUR` |
-| 守护 | 出口检查 `EGRESS_CHECK` | `auto` / `extra` / `off` | `auto`：VPN 接管全部流量时访问公网测试地址；只接管部分网段时用 `EXTRA_PROBE_URL`，没填就不检查。`extra`：用 `EXTRA_PROBE_URL` 判断通不通（2xx / 3xx 算正常）；VPN 接管全部流量时仍会核对出口 IP，发现代理没走 VPN 就重连。`off`：不检查 |
+| 守护 | 出口检查 `EGRESS_CHECK` | `auto` / `extra` / `off` | `auto`：VPN 接管全部流量时访问公网测试地址；只接管部分网段时用 `EXTRA_PROBE_URL`，没填就不检查。`extra`：用 `EXTRA_PROBE_URL` 判断通不通（2xx / 3xx 算正常）；netns 模式下，VPN 接管全部流量时，仍会核对出口 IP，发现代理没走 VPN 就重连。`off`：不检查 |
 | 守护 | 定时重连 `SESSION_RESTART` | `off` / `110m` / `1h50m` / 纯数字＝分钟 | 会话满这个时长就主动登出并立即重连（最短 10 分钟）；改了即时生效，不用重启 |
 | 守护 | 开机自动连接 `AUTOSTART` | `off` / `on` | 启用 `ocm.service` 开机自启 |
 | 日志 | 诊断日志 `WATCH` | `on` / `off` | `ocm-watch.service` |
@@ -408,7 +408,7 @@ ip netns exec ocm_vpn_space ss -lntp            # gost 在 netns 内监听
 - 🔧 **修复**：定时任务的 cron 表达式写错时，菜单会直接退出且不说原因。现在显示 crontab 给出的原因，留在菜单里，原有任务不变
 - 🔧 **修复**：启动前先按 `t`「只改本次」再按 `s` 改设置时，本次的临时值会被一起存进设置文件；命令行选项（如 `-P`）同样。现在 `s` 只保存你在 `s` 里改的项
 - 🔒 **安全**：自动安装 gost 不再下载并执行远程脚本。固定从 GitHub release 下载 v3.2.6 的包，内置 sha256，对得上才安装；已装的 gost 不动。支持 amd64、arm64、armv7、386，其它架构给出手动安装提示
-- 🔒 **安全**：SOCKS5 密码不再出现在进程参数、现场快照和事件日志里：gost v3 改用权限 600 的临时配置文件启动（启动后即删除），备用代理的密码同样不进进程参数，自测用的 curl 从标准输入取密码和目标地址，「额外探测 URL」显示时遮住 `?` 之后的内容（`ocm config get` 仍原样输出），快照会给进程参数里的凭据打码（含 openconnect 的 `-p` / `-C` / `-F`），`SOCKS_USER` / `SOCKS_PASS` / `OC_EXTRA` / `EXTRA_PROBE_URL` 的修改只记「已修改」。旧版 gost v2 仍只能走命令行，会提示升级
+- 🔒 **安全**：SOCKS5 密码不再出现在进程参数、现场快照和事件日志里：gost v3 改用权限 600 的临时配置文件启动（启动后即删除），备用代理按「用户名 + 密码」填的密码同样不进进程参数，自测用的 curl 从标准输入取密码和目标地址，「额外探测 URL」显示时遮住 `?` 之后的内容（`ocm config get` 仍原样输出），快照会给进程参数里的凭据打码（含 openconnect 的 `-p` / `-C` / `-F`），`SOCKS_USER` / `SOCKS_PASS` / `OC_EXTRA` / `EXTRA_PROBE_URL` 的修改只记「已修改」。旧版 gost v2 仍只能走命令行，会提示升级
 - 🔧 **修复**：SOCKS5 密码含 `#`、`%` 等字符时代理起不来，或实际生效的密码和填的不一样。现在填什么就是什么（包括断线时的备用代理）
 - 🔧 **修复**：宿主防火墙的转发策略是 DROP 时（装了 Docker 或 ufw 的机器常见），Netns 模式一直连不上。现在只给自己的虚拟网卡加两条带 `ocm-netns` 注释的放行规则，停止时删净
 - 🔧 **修复**：本机 DNS 是回环地址（Ubuntu 默认的 `127.0.0.53`）且断线保护关闭时，Netns 模式解析不了网关、永远连不上。现在改用 systemd-resolved 记录的真实上游，本机的 `search` / `domain` / `options` 照样保留

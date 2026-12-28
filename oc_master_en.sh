@@ -843,7 +843,7 @@ Too short is falsely triggered by UDP channel switches and brief jitter; too lon
 This is the wait before the first attempt. If it still does not work, the waits grow: 5, 15, 30, 60 minutes, then hourly; the tunnel stays up meanwhile, so recovery is noticed right away.";;
     EGRESS_CHECK) echo "Being logged in does not mean traffic gets through. This decides how the egress is verified; if it fails, a soft reconnect follows after the time set in [DEGRADED_WAIT].
 Automatic: if the VPN takes all traffic, a public test address is probed; if it only takes some networks, the [Extra probe URL] is used when set, otherwise nothing is checked.
-Extra probe URL only: the [Extra probe URL] decides whether traffic gets through, 2xx / 3xx counts as working; if it is empty nothing is checked. If the VPN takes all traffic, the egress IP is still compared, and a proxy found bypassing the VPN is reconnected.
+Extra probe URL only: the [Extra probe URL] decides whether traffic gets through, 2xx / 3xx counts as working; if it is empty nothing is checked. In netns mode, if the VPN takes all traffic, the egress IP is still compared, and a proxy found bypassing the VPN is reconnected.
 Do not check: only looks at whether the process, the interface and the proxy are there.";;
     SESSION_RESTART) echo "Once the session reaches this length, reconnect on purpose: openconnect logs out normally and logs in again about 1-2 seconds later; the proxy pauses for a few seconds.
 Use it when the server has a fixed session length (e.g. it kicks you after 2 hours), to reconnect at a time you choose before being kicked.
@@ -3549,9 +3549,10 @@ Usage: ocm [command] [options]
   config list [-v]         list all settings (-v adds descriptions)
   config get KEY           read one setting
   config set KEY VALUE     change one setting (for SOCKS5 auth use SOCKS_USER / SOCKS_PASS)
+                           better enter SOCKS_PASS in the [Settings] menu: on the command line it stays in the shell history
   accounts                 list accounts (passwords not shown)
   proxy list               list fallback proxies (passwords not shown)
-  proxy add ['line']       add a fallback proxy: asks field by field without an argument; with an argument uses the file format (pipe or URL notation)
+  proxy add ['line']       add a fallback proxy: asks field by field without an argument (recommended, keeps the password out of the shell history); with an argument uses the file format (pipe or URL notation)
   proxy del index|name     delete a fallback proxy
   proxy test [index|name]  access once through the proxy from this host and show the egress IP (tests all without an argument)
   proxy format             format help for the fallback proxy file
@@ -3567,7 +3568,7 @@ Examples:
   ocm log report 7
   ocm config set DEGRADED_WAIT 60
   ocm config set SESSION_RESTART 110m     # reconnect on purpose after 110 minutes (before a 2-hour limit)
-  ocm proxy add 'HK-backup|socks5|203.0.113.20|1080|user|pass' && ocm config set KILL_SWITCH proxy
+  ocm proxy add && ocm config set KILL_SWITCH proxy
 EOF
 }
 
