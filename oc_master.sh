@@ -755,9 +755,9 @@ SET_REGISTRY=(
   "RECONNECT_TIMEOUT|int|300|60:1 分钟,300:5 分钟（openconnect 默认）,900:15 分钟|断网续连时长（秒）|连接"
   "MTU|text|auto|auto:自动,1400:1400,1300:1300,1200:1200|隧道 MTU|连接"
   "OC_EXTRA|text|||openconnect 附加参数|连接"
-  "SOCKS_PORT|int|1080|1080:1080,8585:8585|SOCKS5 端口|代理"
+  "SOCKS_PORT|int|1080|1080:1080,8585:8585|代理端口|代理"
   "LISTEN|listen|127.0.0.1|127.0.0.1:仅本机（经 SSH 隧道访问）,0.0.0.0:全部网卡（对外开放）|监听范围|代理"
-  "SOCKS_AUTH|auth|||SOCKS5 认证|代理"
+  "SOCKS_AUTH|auth|||代理认证|代理"
   "FORWARDER|choice|socat|socat:socat 进程转发（IPv4+IPv6 入口）,iptables:iptables 双 NAT（仅 IPv4 入口）|端口转发方式|代理"
   "KILL_SWITCH|choice|off|off:关（掉线期间代理改走 VPS 出口）,on:开（掉线期间代理直接失败）,proxy:回落代理（掉线期间改走指定代理，都不通则失败）|断线保护|安全"
   "FALLBACK_PROXY|text|auto|auto:自动（按顺序选第一个能连上的）|回落代理选择|安全"
@@ -791,7 +791,7 @@ _set_help() {
   case "$1" in
     ACCOUNT) echo "使用账户文件（${ACCOUNTS_FILE}）里的第几个账户。账户的增删在主菜单「管理 VPN 账户」。";;
     MODE) cat <<'EOT'
-netns   ：VPN 关在独立网络命名空间里，对外提供 SOCKS5 代理；本机 SSH 与其他服务完全不受影响。
+netns   ：VPN 关在独立网络命名空间里，对外提供 SOCKS5 / HTTP 代理；本机 SSH 与其他服务完全不受影响。
           适合"只让部分程序走学校/公司网络"。需要 gost（SOCKS5 服务端）与 socat 或 iptables。
 default ：整机流量走 VPN（自动配置 SSH 保护路由，避免失联）。会影响本机所有服务的出口，
           首次启动带 3 分钟保底自动回滚。
@@ -811,15 +811,16 @@ tls ：所有流量都走 TLS/TCP 隧道（--no-dtls）。稍多一点开销，�
 留空即不加。高级选项：填错会导致连接失败。
 带密钥的参数（如 --token-secret）不要直接填，否则会出现在进程参数里：写进一个 600 权限的文件，
 再填 --config=文件路径。文件里每行一个参数，不带开头的 --，例如 token-secret=base32:密钥";;
-    SOCKS_PORT) echo "SOCKS5 代理监听端口（netns / ocproxy 模式）。必须未被占用。";;
+    SOCKS_PORT) echo "代理监听端口（netns / ocproxy 模式）。必须未被占用。
+netns 模式下 SOCKS5 和 HTTP 代理共用这一个端口（gost 是 v2 时只有 SOCKS5）；ocproxy 只有 SOCKS5。";;
     LISTEN) echo "127.0.0.1：只有本机能连；从自己电脑使用时走 SSH 隧道：ssh -L 端口:127.0.0.1:端口 你的VPS。
-0.0.0.0  ：任何人都能连到这个端口——务必同时开启 SOCKS5 认证，并用防火墙限制来源。
+0.0.0.0  ：任何人都能连到这个端口——务必同时开启代理认证，并用防火墙限制来源。
 自己填   ：只监听填的本机地址，多个用逗号分隔，例如 127.0.0.1,10.0.0.5（组网地址）。
            地址暂时不在本机也能启动 VPN，出现后自动补上。
 （ocproxy 模式始终只监听本机。）";;
-    SOCKS_AUTH) echo "为 SOCKS5 设置用户名/密码（仅 netns 模式）。对外开放监听时强烈建议开启。
+    SOCKS_AUTH) echo "为代理设置用户名/密码，SOCKS5 和 HTTP 通用（仅 netns 模式）。对外开放监听时强烈建议开启。
 用户名不能含 @ : / 引号 反斜杠 空白；密码不能含 / 引号 反斜杠 空白（会破坏 URL 解析）。";;
-    FORWARDER) echo "把宿主端口转进 netns 里的 SOCKS5：
+    FORWARDER) echo "把宿主端口转进 netns 里的代理：
 socat   ：进程级中继，宿主侧 IPv4+IPv6 都可接入，最稳妥（默认）。
 iptables：内核双 NAT，不多一个进程，但只有 IPv4 入口。";;
     KILL_SWITCH) echo "关      ：VPN 掉线/重连的那几秒里，代理仍有响应，但流量出口是 VPS 自己的 IP。
@@ -925,10 +926,11 @@ listen_norm() {
 # 公网地址：不属于内网、组网（100.64/10）、本机回环和链路本地网段
 _ip_public() { ! [[ "$1" =~ ^(10|127|192\.168|169\.254|172\.(1[6-9]|2[0-9]|3[01])|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7]))\. ]]; }
 
-# 状态文件里的监听情况：L_ADDR＝设置的全部地址，L_UP＝已经监听上的，L_MISS＝还没监听上的。没有 LISTEN_UP 的旧状态文件当作全都监听上了
-L_ADDR=127.0.0.1; L_UP=127.0.0.1; L_MISS=""
+# 状态文件里的监听情况：L_ADDR＝设置的全部地址，L_UP＝已经监听上的，L_MISS＝还没监听上的；L_PROTO＝代理支持的协议。没有 LISTEN_UP 的旧状态文件当作全都监听上了
+L_ADDR=127.0.0.1; L_UP=127.0.0.1; L_MISS=""; L_PROTO=SOCKS5
 state_listen() {
-  local a; local -a as=(); L_MISS=""
+  local a; local -a as=(); L_MISS=""; L_PROTO=SOCKS5
+  if grep -q '^PROXY_HTTP=1' "$STATE_FILE" 2>/dev/null; then L_PROTO="SOCKS5 / HTTP"; fi
   L_ADDR=$(sed -n 's/^LISTEN_ADDR=//p' "$STATE_FILE" 2>/dev/null || true); L_ADDR=${L_ADDR:-127.0.0.1}; L_UP=$L_ADDR
   if grep -q '^LISTEN_UP=' "$STATE_FILE" 2>/dev/null; then L_UP=$(sed -n 's/^LISTEN_UP=//p' "$STATE_FILE"); fi
   IFS=',' read -r -a as <<<"$L_ADDR"
@@ -1174,10 +1176,10 @@ _tcp_probe() { timeout 3 bash -c ">/dev/tcp/$1/$2" 2>/dev/null; }
 _yaml_q() { local q="'"; printf "'%s'" "${1//$q/$q$q}"; }
 # 已装的 gost 是不是 v3（v2 不认配置文件的写法）
 _gost_v3() { gost -V 2>&1 | _gq -E 'gost v?3\.'; }
-# 主代理的 gost v3 配置。用文件而不是 -L：密码不进进程参数，也不经 URL 解码。$1=监听（地址:端口）$2=输出文件
+# 主代理的 gost v3 配置，auto＝同一个端口接受 SOCKS5 和 HTTP。用文件而不是 -L：密码不进进程参数，也不经 URL 解码。$1=监听（地址:端口）$2=输出文件
 _main_gen_yaml() {
   ( umask 077
-    { printf 'services:\n- name: ocm\n  addr: "%s"\n  handler:\n    type: socks5\n' "$1"
+    { printf 'services:\n- name: ocm\n  addr: "%s"\n  handler:\n    type: auto\n' "$1"
       if [ -n "${CFG[SOCKS_USER]:-}" ]; then printf '    auth:\n      username: %s\n      password: %s\n' "$(_yaml_q "${CFG[SOCKS_USER]}")" "$(_yaml_q "${CFG[SOCKS_PASS]}")"; fi
       printf '  listener:\n    type: tcp\n'
     } > "$2" )
@@ -1185,7 +1187,7 @@ _main_gen_yaml() {
 # 生成 gost 配置：$1=URL $2=原地址 $3=实际 IP $4=代理端口 $5=监听（地址:端口）$6=监听是否带 SOCKS5 认证 $7=输出文件
 _proxy_gen_yaml() {
   local url="$1" host="$2" ip="$3" port="$4" listen="$5" auth="$6" out="$7" gl tmp ph="" pw="" l re='^([A-Za-z0-9+]+://[^@/?#:]*):([^@/?#]+)@(.*)$'
-  gl="socks5://${listen}"
+  gl="auto://${listen}"
   # gost -O 只打印解析后的配置就退出、不监听，但 URL 会出现在进程参数里：先把密码换成随机占位符，生成后再换回来。
   # 没有「用户:密码@」的写法（ss 整段 base64、?auth=）原样交给 gost
   if [[ "$url" =~ $re ]]; then
@@ -1210,7 +1212,7 @@ _proxy_gen_yaml() {
   fi
   # 监听端的认证直接写进配置：密码不经过进程参数，也不做 URL 解码
   if [ "$auth" = 1 ] && [ -n "${CFG[SOCKS_USER]:-}" ]; then
-    ( umask 077; { sed '/^ *type: socks5$/q' "$tmp"; printf '      auth:\n        username: %s\n        password: %s\n' "$(_yaml_q "${CFG[SOCKS_USER]}")" "$(_yaml_q "${CFG[SOCKS_PASS]}")"; sed '1,/^ *type: socks5$/d' "$tmp"; } > "$tmp.3" ) || { rm -f "$tmp" "$tmp.3"; return 1; }
+    ( umask 077; { sed '/^ *type: auto$/q' "$tmp"; printf '      auth:\n        username: %s\n        password: %s\n' "$(_yaml_q "${CFG[SOCKS_USER]}")" "$(_yaml_q "${CFG[SOCKS_PASS]}")"; sed '1,/^ *type: auto$/d' "$tmp"; } > "$tmp.3" ) || { rm -f "$tmp" "$tmp.3"; return 1; }
     mv -f "$tmp.3" "$tmp"
   fi
   chmod 600 "$tmp"; mv -f "$tmp" "$out"
@@ -1860,7 +1862,7 @@ sup_write_state() {
       if [ "${CFG[MODE]}" = netns ]; then echo "LISTEN_ADDR=${CFG[LISTEN]}"; [ -z "${_FWD_DESC:-}" ] || echo "LISTEN_UP=${_FWD_UP}"; else echo "LISTEN_ADDR=127.0.0.1"; fi
     fi
     if [ "${CFG[MODE]}" = netns ]; then
-      echo "GOST_PID=${GOST_PID:-}"; echo "FORWARDER=${_FWD_DESC:-}"
+      echo "GOST_PID=${GOST_PID:-}"; echo "FORWARDER=${_FWD_DESC:-}"; [ "${GOST_HTTP:-0}" != 1 ] || echo "PROXY_HTTP=1"
       [ -n "${CFG[SOCKS_USER]}" ] && printf 'SOCKS_USER=%q\nSOCKS_PASS=%q\n' "${CFG[SOCKS_USER]}" "${CFG[SOCKS_PASS]}"
       local k; for k in "${!RULE_@}"; do printf "%s='%s'\n" "$k" "${!k}"; done
     fi
@@ -1872,8 +1874,8 @@ sup_write_state() {
 # netns 里的 SOCKS5（gost）+ 宿主转发：首次隧道就绪后启动，之后重连期间保持不动
 sup_start_proxy() {
   local port="${CFG[SOCKS_PORT]}" _r
-  local -a garg=(-C "$MAIN_YAML")
-  if _gost_v3; then _main_gen_yaml "${VETH_NS_IP}:${port}" "$MAIN_YAML" || { sup_log "写不了 gost 配置：$MAIN_YAML"; return 1; }
+  local -a garg=(-C "$MAIN_YAML"); GOST_HTTP=0
+  if _gost_v3; then GOST_HTTP=1; _main_gen_yaml "${VETH_NS_IP}:${port}" "$MAIN_YAML" || { sup_log "写不了 gost 配置：$MAIN_YAML"; return 1; }
   elif [ -n "${CFG[SOCKS_USER]}" ]; then
     garg=("-L=socks5://$(_pct_enc "${CFG[SOCKS_USER]}"):$(_pct_enc "${CFG[SOCKS_PASS]}")@${VETH_NS_IP}:${port}")
     [ -n "${GOST_OLD_NOTED:-}" ] || sup_log "gost 版本较旧，SOCKS 密码会出现在进程参数里，建议升级到 v3。"; GOST_OLD_NOTED=1
@@ -1889,7 +1891,7 @@ sup_start_proxy() {
     sup_fwd_sync || { sup_log "端口转发（${CFG[FORWARDER]}）配置失败"; return 1; }
   fi
   sup_write_state
-  sup_log "SOCKS5 已就绪：${_FWD_UP:-（监听地址都还没出现）}:${port}（gost pid $GOST_PID，转发 ${_FWD_DESC}）"
+  sup_log "$([ $GOST_HTTP = 0 ] || echo "HTTP / ")SOCKS5 已就绪：${_FWD_UP:-（监听地址都还没出现）}:${port}（gost pid $GOST_PID，转发 ${_FWD_DESC}）"
   return 0
 }
 # 转发对账一次：记下补上的、撤下的和丢了的，再更新状态文件
@@ -2345,7 +2347,7 @@ start_preflight() {
       ensure_pkg_iptables
       ensure_cmd_gost || return 1
       if [ "${CFG[FORWARDER]}" = socat ]; then ensure_cmd_socat || return 1; fi
-      _port_usable "${CFG[SOCKS_PORT]}" || { log_err "端口 ${CFG[SOCKS_PORT]} 已被占用，换一个（设置 → SOCKS5 端口）。"; return 1; }
+      _port_usable "${CFG[SOCKS_PORT]}" || { log_err "端口 ${CFG[SOCKS_PORT]} 已被占用，换一个（设置 → 代理端口）。"; return 1; }
       [ "${CFG[LISTEN]}" = 0.0.0.0 ] && [ -z "${CFG[SOCKS_USER]}" ] && log_warn "SOCKS5 对全部网卡开放且没有认证——任何人都能用你的代理。建议设置认证。"
       local _a; local -a _as=(); [ -n "${CFG[SOCKS_USER]}" ] || [ "${CFG[LISTEN]}" = 0.0.0.0 ] || IFS=',' read -r -a _as <<<"${CFG[LISTEN]}"
       for _a in "${_as[@]}"; do if _ip_public "$_a"; then log_warn "${_a} 是公网地址且没有设置密码，任何人都能使用这个代理。"; fi; done
@@ -2489,7 +2491,7 @@ start_result() {
     netns|ocproxy)
       if [ "${CFG[MODE]}" = netns ]; then su=${CFG[SOCKS_USER]}; sp=${CFG[SOCKS_PASS]}; fi
       if [ "$EG_KIND" = public ]; then eg=$(_pub_ip -4 "$(probe_addr "$L_UP"):${CFG[SOCKS_PORT]}" "$su" "$sp" 2>/dev/null || echo "查询失败"); more="  VPN 出口 ${eg}"; fi
-      if [ -n "$L_UP" ]; then log "VPN 已连接：SOCKS5 $(fmt_listen "$L_UP" "${CFG[SOCKS_PORT]}")${EG_CODE:+  探针 ${EG_CODE}}${more}"; [ -z "$L_MISS" ] || echo "   $(listen_note)"
+      if [ -n "$L_UP" ]; then log "VPN 已连接：${L_PROTO} $(fmt_listen "$L_UP" "${CFG[SOCKS_PORT]}")${EG_CODE:+  探针 ${EG_CODE}}${more}"; [ -z "$L_MISS" ] || echo "   $(listen_note)"
       else log "VPN 已连接，但$(listen_note)"; fi
       case ",$L_UP," in *,127.0.0.1,*|*,0.0.0.0,*) log_info "从自己电脑使用：ssh -N -L ${CFG[SOCKS_PORT]}:127.0.0.1:${CFG[SOCKS_PORT]} <你的VPS>，再把浏览器代理设为 SOCKS5 127.0.0.1:${CFG[SOCKS_PORT]}" ;; esac
       ;;
@@ -2584,7 +2586,7 @@ cmd_status() {
     # shellcheck disable=SC1090
     . "$STATE_FILE" 2>/dev/null || true
     printf '当前会话  : 账户 %s  模式 %s  协议 %s' "$(account_field $(( ${ACCOUNT_INDEX:-0} + 1 )) 1 2>/dev/null || echo '?')" "${MODE:-?}" "${VPN_PROTOCOL:-?}"
-    state_listen; [ -n "$SOCKS_PORT" ] && [ -n "$L_UP" ] && printf '  SOCKS5 %s%s' "$(fmt_listen "$L_UP" "$SOCKS_PORT")" "${SOCKS_USER:+（认证 ${SOCKS_USER}:****）}"
+    state_listen; [ -n "$SOCKS_PORT" ] && [ -n "$L_UP" ] && printf '  %s %s%s' "$L_PROTO" "$(fmt_listen "$L_UP" "$SOCKS_PORT")" "${SOCKS_USER:+（认证 ${SOCKS_USER}:****）}"
     [ -n "$FORWARDER" ] && printf '  转发 %s' "$FORWARDER"
     echo
     [ -z "$L_MISS" ] || printf '代理      : %s\n' "$(listen_note)"
@@ -3413,7 +3415,7 @@ settings_edit_item() {
       v="$a" ;;
     auth)
       local u="" p="" yn=""
-      read -rp "启用 SOCKS5 认证? [y/N]: " yn || return 0
+      read -rp "启用代理认证? [y/N]: " yn || return 0
       if [[ "$yn" =~ ^[yY]$ ]]; then
         read -rp "  用户名: " u || return 0
         settings_validate SOCKS_USER "$u" && [ -n "$u" ] || { log_err "用户名无效"; _pause; return 0; }
@@ -3523,7 +3525,7 @@ show_status() {
       # shellcheck disable=SC1090
       . "$STATE_FILE" 2>/dev/null || true
       echo -e "    ${C_BOLD}账户:${C_RESET} $(account_field $(( ${ACCOUNT_INDEX:-0} + 1 )) 1 2>/dev/null || echo '?')   ${C_BOLD}模式:${C_RESET} ${MODE:-?}   ${C_BOLD}协议:${C_RESET} ${VPN_PROTOCOL:-?}"
-      state_listen; [ -n "$SOCKS_PORT" ] && [ -n "$L_UP" ] && echo -e "    ${C_BOLD}SOCKS5:${C_RESET} $(fmt_listen "$L_UP" "$SOCKS_PORT")${SOCKS_USER:+ （认证 ${SOCKS_USER}:****）}${FORWARDER:+ ${C_GREY}by ${FORWARDER}${C_RESET}}"
+      state_listen; [ -n "$SOCKS_PORT" ] && [ -n "$L_UP" ] && echo -e "    ${C_BOLD}${L_PROTO}:${C_RESET} $(fmt_listen "$L_UP" "$SOCKS_PORT")${SOCKS_USER:+ （认证 ${SOCKS_USER}:****）}${FORWARDER:+ ${C_GREY}by ${FORWARDER}${C_RESET}}"
       [ -z "$L_MISS" ] || echo -e "    ${C_YELLOW}$(listen_note $'\n      ')${C_RESET}"
     fi
     if is_vpn_running; then
@@ -3629,7 +3631,7 @@ OpenConnect Master Manager v${VERSION}
       -a, --account N|名称     使用第 N 个 / 指定名称的账户
       -m, --mode MODE          netns | default | ocproxy
       -p, --proto PROTO        anyconnect | pulse | nc | gp | fortinet | array
-      -P, --port N             SOCKS5 端口
+      -P, --port N             代理端口
           --listen ADDR        127.0.0.1 | 0.0.0.0 | IP,IP…（逗号分隔）
           --tls-only | --dtls  数据通道：仅 TLS（--no-dtls）/ ESP·DTLS
           --fwd socat|iptables 端口转发方式
@@ -3650,7 +3652,7 @@ OpenConnect Master Manager v${VERSION}
   heal on|off|status       自动重连开关
   config list [-v]         列出全部设置（-v 附说明）
   config get KEY           读取一项
-  config set KEY VALUE     修改一项（SOCKS5 认证用 SOCKS_USER / SOCKS_PASS）
+  config set KEY VALUE     修改一项（代理认证用 SOCKS_USER / SOCKS_PASS）
                            SOCKS_PASS 建议在菜单「设置」里填：写在命令行会留在 shell 历史里
   accounts                 列出账户（不显示密码）
   proxy list               列出回落代理（不显示密码）

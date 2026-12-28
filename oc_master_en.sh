@@ -755,9 +755,9 @@ SET_REGISTRY=(
   "RECONNECT_TIMEOUT|int|300|60:1 minute,300:5 minutes (openconnect default),900:15 minutes|Reconnect timeout on network loss (s)|Connection"
   "MTU|text|auto|auto:Auto,1400:1400,1300:1300,1200:1200|Tunnel MTU|Connection"
   "OC_EXTRA|text|||Extra openconnect arguments|Connection"
-  "SOCKS_PORT|int|1080|1080:1080,8585:8585|SOCKS5 port|Proxy"
+  "SOCKS_PORT|int|1080|1080:1080,8585:8585|Proxy port|Proxy"
   "LISTEN|listen|127.0.0.1|127.0.0.1:Local only (access via SSH tunnel),0.0.0.0:All interfaces (publicly exposed)|Listen scope|Proxy"
-  "SOCKS_AUTH|auth|||SOCKS5 authentication|Proxy"
+  "SOCKS_AUTH|auth|||Proxy authentication|Proxy"
   "FORWARDER|choice|socat|socat:socat process relay (IPv4+IPv6 entry),iptables:iptables double NAT (IPv4 entry only)|Port forwarding method|Proxy"
   "KILL_SWITCH|choice|off|off:Off (proxy uses the VPS egress while the VPN is down),on:On (proxy fails outright while the VPN is down),proxy:Fallback proxy (use the given proxies while the VPN is down; fail if none is reachable)|Kill switch|Security"
   "FALLBACK_PROXY|text|auto|auto:Auto (first reachable one in list order)|Fallback proxy choice|Security"
@@ -791,7 +791,7 @@ _set_help() {
   case "$1" in
     ACCOUNT) echo "Which account in the accounts file (${ACCOUNTS_FILE}) to use. Accounts are added/removed via [Manage VPN accounts] in the main menu.";;
     MODE) cat <<'EOT'
-netns   : the VPN is confined to a separate network namespace and exposed as a SOCKS5 proxy; local SSH and other services are completely unaffected.
+netns   : the VPN is confined to a separate network namespace and exposed as a SOCKS5 / HTTP proxy; local SSH and other services are completely unaffected.
           Suits "only some programs should go through the school/company network". Needs gost (SOCKS5 server) plus socat or iptables.
 default : all host traffic goes through the VPN (SSH protection routes are set up automatically so you are not locked out). Changes the egress of every service on this host;
           the first start comes with a 3-minute automatic fallback rollback.
@@ -811,15 +811,16 @@ Note: when the server ends the session (e.g. session expiry) openconnect exits i
 Leave empty for none. Advanced option: wrong values will make the connection fail.
 Do not enter options that carry secrets (such as --token-secret) here, they would show up in the process arguments:
 put them in a file with mode 600 and enter --config=FILE. One option per line without the leading --, e.g. token-secret=base32:SECRET";;
-    SOCKS_PORT) echo "SOCKS5 proxy listen port (netns / ocproxy mode). Must not be in use.";;
+    SOCKS_PORT) echo "Proxy listen port (netns / ocproxy mode). Must not be in use.
+In netns mode SOCKS5 and HTTP share this one port (with gost v2 only SOCKS5 works); ocproxy offers SOCKS5 only.";;
     LISTEN) echo "127.0.0.1: only this host can connect; from your own computer use an SSH tunnel: ssh -L port:127.0.0.1:port your-VPS.
-0.0.0.0  : anyone can reach this port - be sure to enable SOCKS5 authentication as well and restrict sources with a firewall.
+0.0.0.0  : anyone can reach this port - be sure to enable proxy authentication as well and restrict sources with a firewall.
 your own : listens only on the local addresses you enter, separated by commas, e.g. 127.0.0.1,10.0.0.5 (overlay network address).
            The VPN still starts if an address is not on this host yet; it is added once it appears.
 (ocproxy mode always listens locally only.)";;
-    SOCKS_AUTH) echo "Set a SOCKS5 username/password (netns mode only). Strongly recommended when listening publicly.
+    SOCKS_AUTH) echo "Set a proxy username/password for both SOCKS5 and HTTP (netns mode only). Strongly recommended when listening publicly.
 Username must not contain @ : / quotes backslash whitespace; password must not contain / quotes backslash whitespace (they break URL parsing).";;
-    FORWARDER) echo "Forwards the host port to the SOCKS5 server inside netns:
+    FORWARDER) echo "Forwards the host port to the proxy inside netns:
 socat   : process-level relay, reachable over both IPv4+IPv6 on the host side, the safest choice (default).
 iptables: kernel double NAT, no extra process, but IPv4 entry only.";;
     KILL_SWITCH) echo "Off           : during the few seconds the VPN is down/reconnecting the proxy still responds, but traffic leaves via the VPS's own IP.
@@ -925,10 +926,11 @@ listen_norm() {
 # Public address: not in the private, overlay (100.64/10), loopback or link-local ranges
 _ip_public() { ! [[ "$1" =~ ^(10|127|192\.168|169\.254|172\.(1[6-9]|2[0-9]|3[01])|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7]))\. ]]; }
 
-# Listen state from the state file: L_ADDR = all configured addresses, L_UP = already listening, L_MISS = not yet. An old state file without LISTEN_UP counts as all listening
-L_ADDR=127.0.0.1; L_UP=127.0.0.1; L_MISS=""
+# Listen state from the state file: L_ADDR = all configured addresses, L_UP = already listening, L_MISS = not yet; L_PROTO = protocols the proxy speaks. An old state file without LISTEN_UP counts as all listening
+L_ADDR=127.0.0.1; L_UP=127.0.0.1; L_MISS=""; L_PROTO=SOCKS5
 state_listen() {
-  local a; local -a as=(); L_MISS=""
+  local a; local -a as=(); L_MISS=""; L_PROTO=SOCKS5
+  if grep -q '^PROXY_HTTP=1' "$STATE_FILE" 2>/dev/null; then L_PROTO="SOCKS5 / HTTP"; fi
   L_ADDR=$(sed -n 's/^LISTEN_ADDR=//p' "$STATE_FILE" 2>/dev/null || true); L_ADDR=${L_ADDR:-127.0.0.1}; L_UP=$L_ADDR
   if grep -q '^LISTEN_UP=' "$STATE_FILE" 2>/dev/null; then L_UP=$(sed -n 's/^LISTEN_UP=//p' "$STATE_FILE"); fi
   IFS=',' read -r -a as <<<"$L_ADDR"
@@ -1174,10 +1176,10 @@ _tcp_probe() { timeout 3 bash -c ">/dev/tcp/$1/$2" 2>/dev/null; }
 _yaml_q() { local q="'"; printf "'%s'" "${1//$q/$q$q}"; }
 # Is the installed gost v3? (v2 does not understand this config format)
 _gost_v3() { gost -V 2>&1 | _gq -E 'gost v?3\.'; }
-# gost v3 config of the main proxy. A file instead of -L: the password stays out of the process arguments and is not URL-decoded. $1=listen (address:port) $2=output file
+# gost v3 config of the main proxy; auto = SOCKS5 and HTTP on the same port. A file instead of -L: the password stays out of the process arguments and is not URL-decoded. $1=listen (address:port) $2=output file
 _main_gen_yaml() {
   ( umask 077
-    { printf 'services:\n- name: ocm\n  addr: "%s"\n  handler:\n    type: socks5\n' "$1"
+    { printf 'services:\n- name: ocm\n  addr: "%s"\n  handler:\n    type: auto\n' "$1"
       if [ -n "${CFG[SOCKS_USER]:-}" ]; then printf '    auth:\n      username: %s\n      password: %s\n' "$(_yaml_q "${CFG[SOCKS_USER]}")" "$(_yaml_q "${CFG[SOCKS_PASS]}")"; fi
       printf '  listener:\n    type: tcp\n'
     } > "$2" )
@@ -1185,7 +1187,7 @@ _main_gen_yaml() {
 # Generate the gost config: $1=URL $2=original address $3=actual IP $4=proxy port $5=listen (addr:port) $6=whether the listener uses SOCKS5 auth $7=output file
 _proxy_gen_yaml() {
   local url="$1" host="$2" ip="$3" port="$4" listen="$5" auth="$6" out="$7" gl tmp ph="" pw="" l re='^([A-Za-z0-9+]+://[^@/?#:]*):([^@/?#]+)@(.*)$'
-  gl="socks5://${listen}"
+  gl="auto://${listen}"
   # gost -O only prints the parsed config and exits, without listening, but the URL shows up in the process arguments: the password is swapped for a random placeholder and put back afterwards.
   # Forms without user:password@ (ss with everything in base64, ?auth=) are passed to gost as they are
   if [[ "$url" =~ $re ]]; then
@@ -1210,7 +1212,7 @@ _proxy_gen_yaml() {
   fi
   # The listener's credentials go straight into the config: not via process arguments, not URL-decoded
   if [ "$auth" = 1 ] && [ -n "${CFG[SOCKS_USER]:-}" ]; then
-    ( umask 077; { sed '/^ *type: socks5$/q' "$tmp"; printf '      auth:\n        username: %s\n        password: %s\n' "$(_yaml_q "${CFG[SOCKS_USER]}")" "$(_yaml_q "${CFG[SOCKS_PASS]}")"; sed '1,/^ *type: socks5$/d' "$tmp"; } > "$tmp.3" ) || { rm -f "$tmp" "$tmp.3"; return 1; }
+    ( umask 077; { sed '/^ *type: auto$/q' "$tmp"; printf '      auth:\n        username: %s\n        password: %s\n' "$(_yaml_q "${CFG[SOCKS_USER]}")" "$(_yaml_q "${CFG[SOCKS_PASS]}")"; sed '1,/^ *type: auto$/d' "$tmp"; } > "$tmp.3" ) || { rm -f "$tmp" "$tmp.3"; return 1; }
     mv -f "$tmp.3" "$tmp"
   fi
   chmod 600 "$tmp"; mv -f "$tmp" "$out"
@@ -1860,7 +1862,7 @@ sup_write_state() {
       if [ "${CFG[MODE]}" = netns ]; then echo "LISTEN_ADDR=${CFG[LISTEN]}"; [ -z "${_FWD_DESC:-}" ] || echo "LISTEN_UP=${_FWD_UP}"; else echo "LISTEN_ADDR=127.0.0.1"; fi
     fi
     if [ "${CFG[MODE]}" = netns ]; then
-      echo "GOST_PID=${GOST_PID:-}"; echo "FORWARDER=${_FWD_DESC:-}"
+      echo "GOST_PID=${GOST_PID:-}"; echo "FORWARDER=${_FWD_DESC:-}"; [ "${GOST_HTTP:-0}" != 1 ] || echo "PROXY_HTTP=1"
       [ -n "${CFG[SOCKS_USER]}" ] && printf 'SOCKS_USER=%q\nSOCKS_PASS=%q\n' "${CFG[SOCKS_USER]}" "${CFG[SOCKS_PASS]}"
       local k; for k in "${!RULE_@}"; do printf "%s='%s'\n" "$k" "${!k}"; done
     fi
@@ -1872,8 +1874,8 @@ sup_write_state() {
 # SOCKS5 inside netns (gost) + host forwarding: started once the tunnel first comes up, then left untouched during reconnects
 sup_start_proxy() {
   local port="${CFG[SOCKS_PORT]}" _r
-  local -a garg=(-C "$MAIN_YAML")
-  if _gost_v3; then _main_gen_yaml "${VETH_NS_IP}:${port}" "$MAIN_YAML" || { sup_log "Cannot write the gost config: $MAIN_YAML"; return 1; }
+  local -a garg=(-C "$MAIN_YAML"); GOST_HTTP=0
+  if _gost_v3; then GOST_HTTP=1; _main_gen_yaml "${VETH_NS_IP}:${port}" "$MAIN_YAML" || { sup_log "Cannot write the gost config: $MAIN_YAML"; return 1; }
   elif [ -n "${CFG[SOCKS_USER]}" ]; then
     garg=("-L=socks5://$(_pct_enc "${CFG[SOCKS_USER]}"):$(_pct_enc "${CFG[SOCKS_PASS]}")@${VETH_NS_IP}:${port}")
     [ -n "${GOST_OLD_NOTED:-}" ] || sup_log "This gost is an old version: the SOCKS password will show up in the process arguments. Upgrading to v3 is recommended."; GOST_OLD_NOTED=1
@@ -1889,7 +1891,7 @@ sup_start_proxy() {
     sup_fwd_sync || { sup_log "Port forwarding (${CFG[FORWARDER]}) setup failed"; return 1; }
   fi
   sup_write_state
-  sup_log "SOCKS5 ready: ${_FWD_UP:-(no listen address exists yet)}:${port} (gost pid $GOST_PID, forwarder ${_FWD_DESC})"
+  sup_log "$([ $GOST_HTTP = 0 ] || echo "HTTP / ")SOCKS5 ready: ${_FWD_UP:-(no listen address exists yet)}:${port} (gost pid $GOST_PID, forwarder ${_FWD_DESC})"
   return 0
 }
 # Check the forwarding once: log what was added, dropped or found missing, then update the state file
@@ -2345,7 +2347,7 @@ start_preflight() {
       ensure_pkg_iptables
       ensure_cmd_gost || return 1
       if [ "${CFG[FORWARDER]}" = socat ]; then ensure_cmd_socat || return 1; fi
-      _port_usable "${CFG[SOCKS_PORT]}" || { log_err "Port ${CFG[SOCKS_PORT]} is already in use; pick another (Settings -> SOCKS5 port)."; return 1; }
+      _port_usable "${CFG[SOCKS_PORT]}" || { log_err "Port ${CFG[SOCKS_PORT]} is already in use; pick another (Settings -> Proxy port)."; return 1; }
       [ "${CFG[LISTEN]}" = 0.0.0.0 ] && [ -z "${CFG[SOCKS_USER]}" ] && log_warn "SOCKS5 is open on all interfaces without authentication - anyone can use your proxy. Setting up authentication is recommended."
       local _a; local -a _as=(); [ -n "${CFG[SOCKS_USER]}" ] || [ "${CFG[LISTEN]}" = 0.0.0.0 ] || IFS=',' read -r -a _as <<<"${CFG[LISTEN]}"
       for _a in "${_as[@]}"; do if _ip_public "$_a"; then log_warn "${_a} is a public address and no password is set: anyone can use this proxy."; fi; done
@@ -2489,7 +2491,7 @@ start_result() {
     netns|ocproxy)
       if [ "${CFG[MODE]}" = netns ]; then su=${CFG[SOCKS_USER]}; sp=${CFG[SOCKS_PASS]}; fi
       if [ "$EG_KIND" = public ]; then eg=$(_pub_ip -4 "$(probe_addr "$L_UP"):${CFG[SOCKS_PORT]}" "$su" "$sp" 2>/dev/null || echo "lookup-failed"); more="  VPN egress ${eg}"; fi
-      if [ -n "$L_UP" ]; then log "VPN connected: SOCKS5 $(fmt_listen "$L_UP" "${CFG[SOCKS_PORT]}")${EG_CODE:+  probe ${EG_CODE}}${more}"; [ -z "$L_MISS" ] || echo "   $(listen_note)"
+      if [ -n "$L_UP" ]; then log "VPN connected: ${L_PROTO} $(fmt_listen "$L_UP" "${CFG[SOCKS_PORT]}")${EG_CODE:+  probe ${EG_CODE}}${more}"; [ -z "$L_MISS" ] || echo "   $(listen_note)"
       else log "VPN connected, but $(listen_note)"; fi
       case ",$L_UP," in *,127.0.0.1,*|*,0.0.0.0,*) log_info "To use from your own computer: ssh -N -L ${CFG[SOCKS_PORT]}:127.0.0.1:${CFG[SOCKS_PORT]} <your-VPS>, then set the browser proxy to SOCKS5 127.0.0.1:${CFG[SOCKS_PORT]}" ;; esac
       ;;
@@ -2584,7 +2586,7 @@ cmd_status() {
     # shellcheck disable=SC1090
     . "$STATE_FILE" 2>/dev/null || true
     printf 'Session     : account %s  mode %s  protocol %s' "$(account_field $(( ${ACCOUNT_INDEX:-0} + 1 )) 1 2>/dev/null || echo '?')" "${MODE:-?}" "${VPN_PROTOCOL:-?}"
-    state_listen; [ -n "$SOCKS_PORT" ] && [ -n "$L_UP" ] && printf '  SOCKS5 %s%s' "$(fmt_listen "$L_UP" "$SOCKS_PORT")" "${SOCKS_USER:+ (auth ${SOCKS_USER}:****)}"
+    state_listen; [ -n "$SOCKS_PORT" ] && [ -n "$L_UP" ] && printf '  %s %s%s' "$L_PROTO" "$(fmt_listen "$L_UP" "$SOCKS_PORT")" "${SOCKS_USER:+ (auth ${SOCKS_USER}:****)}"
     [ -n "$FORWARDER" ] && printf '  forwarder %s' "$FORWARDER"
     echo
     [ -z "$L_MISS" ] || printf 'Proxy       : %s\n' "$(listen_note)"
@@ -3413,7 +3415,7 @@ settings_edit_item() {
       v="$a" ;;
     auth)
       local u="" p="" yn=""
-      read -rp "Enable SOCKS5 authentication? [y/N]: " yn || return 0
+      read -rp "Enable proxy authentication? [y/N]: " yn || return 0
       if [[ "$yn" =~ ^[yY]$ ]]; then
         read -rp "  Username: " u || return 0
         settings_validate SOCKS_USER "$u" && [ -n "$u" ] || { log_err "Invalid username"; _pause; return 0; }
@@ -3523,7 +3525,7 @@ show_status() {
       # shellcheck disable=SC1090
       . "$STATE_FILE" 2>/dev/null || true
       echo -e "    ${C_BOLD}Account:${C_RESET} $(account_field $(( ${ACCOUNT_INDEX:-0} + 1 )) 1 2>/dev/null || echo '?')   ${C_BOLD}Mode:${C_RESET} ${MODE:-?}   ${C_BOLD}Protocol:${C_RESET} ${VPN_PROTOCOL:-?}"
-      state_listen; [ -n "$SOCKS_PORT" ] && [ -n "$L_UP" ] && echo -e "    ${C_BOLD}SOCKS5:${C_RESET} $(fmt_listen "$L_UP" "$SOCKS_PORT")${SOCKS_USER:+ (auth ${SOCKS_USER}:****)}${FORWARDER:+ ${C_GREY}by ${FORWARDER}${C_RESET}}"
+      state_listen; [ -n "$SOCKS_PORT" ] && [ -n "$L_UP" ] && echo -e "    ${C_BOLD}${L_PROTO}:${C_RESET} $(fmt_listen "$L_UP" "$SOCKS_PORT")${SOCKS_USER:+ (auth ${SOCKS_USER}:****)}${FORWARDER:+ ${C_GREY}by ${FORWARDER}${C_RESET}}"
       [ -z "$L_MISS" ] || echo -e "    ${C_YELLOW}$(listen_note $'\n      ')${C_RESET}"
     fi
     if is_vpn_running; then
@@ -3629,7 +3631,7 @@ Usage: ocm [command] [options]
       -a, --account N|name     use account number N / the account with this name
       -m, --mode MODE          netns | default | ocproxy
       -p, --proto PROTO        anyconnect | pulse | nc | gp | fortinet | array
-      -P, --port N             SOCKS5 port
+      -P, --port N             proxy port
           --listen ADDR        127.0.0.1 | 0.0.0.0 | IP,IP... (comma-separated)
           --tls-only | --dtls  data channel: TLS only (--no-dtls) / ESP·DTLS
           --fwd socat|iptables port forwarding method
@@ -3650,7 +3652,7 @@ Usage: ocm [command] [options]
   heal on|off|status       auto reconnect switch
   config list [-v]         list all settings (-v adds descriptions)
   config get KEY           read one setting
-  config set KEY VALUE     change one setting (for SOCKS5 auth use SOCKS_USER / SOCKS_PASS)
+  config set KEY VALUE     change one setting (for proxy auth use SOCKS_USER / SOCKS_PASS)
                            better enter SOCKS_PASS in the [Settings] menu: on the command line it stays in the shell history
   accounts                 list accounts (passwords not shown)
   proxy list               list fallback proxies (passwords not shown)

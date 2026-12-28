@@ -27,7 +27,7 @@ Three Running Modes | systemd-managed + Auto-Reconnect | Built-in Diagnostic Log
 |------|------|------|------|------|----------|
 | **Default Mode** | 🛡️ | Global VPN + SSH Protection | ✅ | ✅ | The whole machine needs to go through the VPN |
 | **ocproxy Mode** | 🔌 | User-space SOCKS5 (no tun device) | ✅ | ❌ | Lightweight proxy needs |
-| **Netns Mode** | 🌐 | Network Namespace Isolation + SOCKS5 | ✅ | ✅ | **Recommended**! Only the programs that need it go through the VPN; the host is completely unaffected |
+| **Netns Mode** | 🌐 | Network Namespace Isolation + SOCKS5 / HTTP | ✅ | ✅ | **Recommended**! Only the programs that need it go through the VPN; the host is completely unaffected |
 
 ### 🔥 Core Features
 
@@ -53,7 +53,7 @@ Three Running Modes | systemd-managed + Auto-Reconnect | Built-in Diagnostic Log
   - The first start comes with a 3-minute failsafe automatic rollback
 
 - ✅ **Network Namespace isolation** (Netns Mode)
-  - A completely independent network environment, accessed through a SOCKS5 proxy (optional username/password)
+  - A completely independent network environment, accessed through a SOCKS5 or HTTP proxy (same port, optional username/password)
   - Two port-forwarding backends: socat (IPv4+IPv6 entry) / iptables double NAT (IPv4 entry only)
   - Optional **kill switch**: when the VPN is down the proxy simply fails; traffic never leaves through the VPS's own egress
   - Or a **fallback proxy** (new in v8.1): while the VPN is down, new connections automatically go through a backup proxy you specify (socks5 / http / https / ss, etc.); they switch back once the VPN recovers, and connections made during fallback are not cut
@@ -77,7 +77,7 @@ Three Running Modes | systemd-managed + Auto-Reconnect | Built-in Diagnostic Log
 
 - `openconnect` - OpenConnect VPN client
 - `ocproxy` - Required for ocproxy mode
-- `gost` - SOCKS5 server for Netns mode
+- `gost` - SOCKS5 / HTTP proxy for Netns mode
 - `socat` - Port forwarding for Netns mode (**preferred**)
 - `iptables` - Fallback port forwarding (double NAT), netns egress NAT, kill switch
 - `iproute2` - Network configuration tools
@@ -114,7 +114,7 @@ The first run automatically creates the shortcut command `ocm`; after that, just
 ### First Run (Three Steps)
 
 1. `6) Manage VPN Accounts` → add an account: display name, username, password, VPN server address, auth group (optional), protocol (optional)
-2. `5) Settings` → at least confirm **Running mode**, **VPN protocol** (must match the gateway) and **SOCKS5 port**
+2. `5) Settings` → at least confirm **Running mode**, **VPN protocol** (must match the gateway) and **Proxy port**
 3. `1) Start VPN` → check the summary, press Enter to start
 
 Command-line equivalent:
@@ -126,12 +126,20 @@ ocm config set SOCKS_PORT 8585
 ocm start
 ```
 
-After a successful start, the SOCKS5 address and the VPN egress IP are shown. To use it from your own computer (when listening on localhost only):
+After a successful start, the proxy address and the VPN egress IP are shown. To use it from your own computer (when listening on localhost only):
 
 ```bash
 ssh -N -L 8585:127.0.0.1:8585 root@your-VPS
 # then set the browser / application proxy to SOCKS5 127.0.0.1:8585
 ```
+
+In Netns mode SOCKS5 and HTTP share this one port, with the same username and password. For programs that only support HTTP proxies:
+
+```bash
+export http_proxy=http://127.0.0.1:8585 https_proxy=http://127.0.0.1:8585
+```
+
+ocproxy mode, and machines that already had gost v2 installed, offer SOCKS5 only.
 
 <a id="listen-addresses"></a>
 To let other machines on an overlay network (Tailscale, WireGuard, ...) use this proxy without opening it to the internet, enter several listen addresses:
@@ -157,9 +165,9 @@ Settings are stored in `/etc/oc-master/settings.conf` (`600`). Every item has a 
 | Connection | Reconnect-on-outage duration `RECONNECT_TIMEOUT` | 60 / 300 / 900 seconds | How long openconnect keeps reconnecting by itself after a brief network outage; has no effect when the server terminates the session |
 | Connection | Tunnel MTU `MTU` | `auto` / 1400 / 1300 / … | Lower it when large files or certain sites stall |
 | Connection | Extra arguments `OC_EXTRA` | Free text | Appended verbatim to openconnect, e.g. `--useragent=…`. Options that carry secrets (such as `--token-secret`) show up in the process arguments: put them in a file with mode 600 (one per line, without the leading `--`, e.g. `token-secret=base32:SECRET`) and enter `--config=FILE` |
-| Proxy | SOCKS5 port `SOCKS_PORT` | Number | netns / ocproxy modes |
+| Proxy | Proxy port `SOCKS_PORT` | Number | netns / ocproxy modes. In netns mode SOCKS5 and HTTP share it (requires gost v3) |
 | Proxy | Listen scope `LISTEN` | `127.0.0.1` / `0.0.0.0` / several IPv4 addresses, comma-separated | netns mode only. Always set authentication when exposing it externally. With several addresses the proxy listens only on those local addresses, see [several listen addresses](#listen-addresses) |
-| Proxy | SOCKS5 authentication `SOCKS_USER`/`SOCKS_PASS` | — | netns mode only. Better enter the password in the [Settings] menu: with `ocm config set` on the command line it stays in the shell history |
+| Proxy | Proxy authentication `SOCKS_USER`/`SOCKS_PASS` | — | netns mode only, for both SOCKS5 and HTTP. Better enter the password in the [Settings] menu: with `ocm config set` on the command line it stays in the shell history |
 | Proxy | Port forwarder `FORWARDER` | `socat` / `iptables` | socat has an IPv4+IPv6 entry; iptables has an IPv4 entry only |
 | Security | Kill switch `KILL_SWITCH` | `off` / `on` / `proxy` | `on`: when the VPN is down the proxy simply fails and never falls back to the VPS egress; `proxy`: use the [fallback proxies](#fallback-proxy), and behave like `on` if none is reachable (netns only) |
 | Security | Fallback proxy choice `FALLBACK_PROXY` | `auto` / display name | `auto`: the first reachable one in list order; a display name: only that one |
@@ -265,7 +273,7 @@ No field may contain `|`. See also [examples/vpn_accounts.example](examples/vpn_
 
 ### 🔀 Fallback Proxy (Backup Egress for the Kill Switch)
 
-With the kill switch set to `proxy`, **new connections** to the SOCKS5 proxy go through a proxy you specify while the VPN is down or reconnecting; as soon as the VPN recovers, new connections switch back to the VPN. Connections established during fallback are not cut by the switch back.
+With the kill switch set to `proxy`, **new connections** to the proxy (SOCKS5 and HTTP) go through a proxy you specify while the VPN is down or reconnecting; as soon as the VPN recovers, new connections switch back to the VPN. Connections established during fallback are not cut by the switch back.
 If no proxy is reachable it behaves like `on`: connections fail outright and **never** use the VPS's own egress. Netns mode only.
 
 ```bash
@@ -418,6 +426,7 @@ ip netns exec ocm_vpn_space ss -lntp            # gost listens inside the netns
 ### v8.3.0 (2026-12-28)
 
 - ✨ **New**: the listen scope accepts several addresses, e.g. `127.0.0.1,100.64.0.5`, and the proxy listens only on those local addresses. If one is not on this host yet the VPN connects anyway and it is added once it appears; lost `socat` processes or `iptables` rules are restored as well. With `iptables`, outside connections also work when the forward policy of the host is DROP
+- ✨ **New**: the proxy port in Netns mode accepts both SOCKS5 and HTTP with the same username and password, also while a fallback proxy is in use (requires gost v3)
 - 🔧 **Fixed**: adding an account from the menu lost backslashes and leading/trailing spaces in the password, and deleting an account could leave the default pointing at a different one. The default now always follows the same account (if the default itself is deleted, the first account becomes the default and you are told); accounts cannot be deleted while the VPN is running; account files edited on Windows (CRLF) work as is
 - 🔧 **Fixed**: an invalid cron expression made the menu exit without an explanation. The reason given by crontab is now shown, the menu stays open and existing jobs are left alone
 - 🔧 **Fixed**: pressing `t` (this run only) and then `s` before starting also wrote the temporary values into the settings file; command-line options such as `-P` did the same. `s` now saves only what you change in `s`

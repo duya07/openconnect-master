@@ -27,7 +27,7 @@
 |------|------|------|------|------|----------|
 | **默认模式** | 🛡️ | 全局 VPN + SSH 保护 | ✅ | ✅ | 需要整机走 VPN |
 | **ocproxy 模式** | 🔌 | 用户态 SOCKS5（不建 tun） | ✅ | ❌ | 轻量级代理需求 |
-| **Netns 模式** | 🌐 | Network Namespace 隔离 + SOCKS5 | ✅ | ✅ | **推荐**！只让需要的程序走 VPN，宿主完全不受影响 |
+| **Netns 模式** | 🌐 | Network Namespace 隔离 + SOCKS5 / HTTP | ✅ | ✅ | **推荐**！只让需要的程序走 VPN，宿主完全不受影响 |
 
 ### 🔥 核心功能
 
@@ -53,7 +53,7 @@
   - 首次启动带 3 分钟保底自动回滚
 
 - ✅ **Network Namespace 隔离**（Netns 模式）
-  - 完全独立的网络环境，通过 SOCKS5 代理访问（可选用户名/密码）
+  - 完全独立的网络环境，通过 SOCKS5 或 HTTP 代理访问（同一个端口，可选用户名/密码）
   - 两种端口转发后端：socat（IPv4+IPv6 入口）/ iptables 双 NAT（仅 IPv4 入口）
   - 可选**断线保护**：VPN 不通时代理直接失败，流量绝不从 VPS 自己的出口出去
   - 或者**回落代理**（v8.1 新增）：VPN 不通时新连接自动改走你指定的备用代理（socks5 / http / https / ss 等），VPN 恢复后自动切回，回落期间的连接不断
@@ -77,7 +77,7 @@
 
 - `openconnect` - OpenConnect VPN 客户端
 - `ocproxy` - ocproxy 模式所需
-- `gost` - Netns 模式的 SOCKS5 服务器
+- `gost` - Netns 模式的 SOCKS5 / HTTP 代理
 - `socat` - Netns 模式的端口转发（**首选**）
 - `iptables` - 端口转发兜底方案（双 NAT）、netns 出口 NAT、断线保护
 - `iproute2` - 网络配置工具
@@ -113,7 +113,7 @@ chmod +x oc_master.sh
 ### 首次运行（三步）
 
 1. `6) 管理 VPN 账户` → 添加账户：显示名、用户名、密码、VPN 服务器地址、认证组（可选）、协议（可选）
-2. `5) 设置` → 至少确认 **运行模式**、**VPN 协议**（必须与网关一致）、**SOCKS5 端口**
+2. `5) 设置` → 至少确认 **运行模式**、**VPN 协议**（必须与网关一致）、**代理端口**
 3. `1) 启动 VPN` → 检查摘要，回车启动
 
 命令行等价写法：
@@ -125,12 +125,20 @@ ocm config set SOCKS_PORT 8585
 ocm start
 ```
 
-启动成功后会显示 SOCKS5 地址与 VPN 出口 IP。在自己电脑上使用（监听仅本机时）：
+启动成功后会显示代理地址与 VPN 出口 IP。在自己电脑上使用（监听仅本机时）：
 
 ```bash
 ssh -N -L 8585:127.0.0.1:8585 root@你的VPS
 # 然后把浏览器 / 应用的代理设为 SOCKS5 127.0.0.1:8585
 ```
+
+Netns 模式下，SOCKS5 和 HTTP 代理共用这一个端口，用户名和密码也是同一套。只认 HTTP 代理的程序这样设：
+
+```bash
+export http_proxy=http://127.0.0.1:8585 https_proxy=http://127.0.0.1:8585
+```
+
+ocproxy 模式，以及机器上原来装的是 gost v2 时，只有 SOCKS5。
 
 <a id="listen-addresses"></a>
 想让组网（Tailscale、WireGuard 等）里的其它机器直接用这个代理，又不想对公网开放，就填多个监听地址：
@@ -156,9 +164,9 @@ ocm restart
 | 连接 | 断网续连时长 `RECONNECT_TIMEOUT` | 60 / 300 / 900 秒 | 网络闪断时 openconnect 自己续连多久；对服务器主动终止无效 |
 | 连接 | 隧道 MTU `MTU` | `auto` / 1400 / 1300 / … | 大文件或个别站点卡住时调小 |
 | 连接 | 附加参数 `OC_EXTRA` | 自由文本 | 原样追加给 openconnect，例如 `--useragent=…`。带密钥的参数（如 `--token-secret`）会出现在进程参数里，请写进 600 权限的文件（每行一个，不带开头的 `--`，如 `token-secret=base32:密钥`），再填 `--config=文件路径` |
-| 代理 | SOCKS5 端口 `SOCKS_PORT` | 数字 | netns / ocproxy 模式 |
+| 代理 | 代理端口 `SOCKS_PORT` | 数字 | netns / ocproxy 模式。netns 模式下 SOCKS5 和 HTTP 共用（需要 gost v3） |
 | 代理 | 监听范围 `LISTEN` | `127.0.0.1` / `0.0.0.0` / 多个 IPv4 用逗号分隔 | 仅 netns 模式。对外开放时务必设置认证。填多个时只在这些本机地址上监听，见[多个监听地址](#listen-addresses) |
-| 代理 | SOCKS5 认证 `SOCKS_USER`/`SOCKS_PASS` | — | 仅 netns 模式。密码建议在菜单「设置」里填，用 `ocm config set` 写在命令行会留在 shell 历史里 |
+| 代理 | 代理认证 `SOCKS_USER`/`SOCKS_PASS` | — | 仅 netns 模式，SOCKS5 和 HTTP 通用。密码建议在菜单「设置」里填，用 `ocm config set` 写在命令行会留在 shell 历史里 |
 | 代理 | 端口转发方式 `FORWARDER` | `socat` / `iptables` | socat 有 IPv4+IPv6 入口；iptables 仅 IPv4 入口 |
 | 安全 | 断线保护 `KILL_SWITCH` | `off` / `on` / `proxy` | `on`：VPN 不通时代理直接失败，绝不改走 VPS 出口；`proxy`：改走[回落代理](#fallback-proxy)，都不通则同 `on`（仅 netns） |
 | 安全 | 回落代理选择 `FALLBACK_PROXY` | `auto` / 显示名 | `auto`：按列表顺序用第一个能连上的；显示名：只用它 |
@@ -264,7 +272,7 @@ ocm log report 7
 
 ### 🔀 回落代理（断线保护的备用出口）
 
-把「断线保护」设为 `proxy` 后，VPN 掉线 / 重连期间，SOCKS5 代理的**新连接**自动改走你指定的代理；VPN 一恢复，新连接马上切回 VPN。回落期间已经建立的连接不会因为切回而中断。
+把「断线保护」设为 `proxy` 后，VPN 掉线 / 重连期间，代理（SOCKS5 和 HTTP）的**新连接**自动改走你指定的代理；VPN 一恢复，新连接马上切回 VPN。回落期间已经建立的连接不会因为切回而中断。
 代理都连不上时与 `on` 相同：直接失败，**绝不**改走 VPS 自己的出口。仅 netns 模式。
 
 ```bash
@@ -417,6 +425,7 @@ ip netns exec ocm_vpn_space ss -lntp            # gost 在 netns 内监听
 ### v8.3.0 (2026-12-28)
 
 - ✨ **新增**：监听范围可以填多个地址，例如 `127.0.0.1,100.64.0.5`，只在这些本机地址上监听。地址暂时不在本机时 VPN 照常连接，出现后自动补上；`socat` 进程或 `iptables` 规则丢了也会自动补。`iptables` 方式下，宿主转发策略是 DROP 时外部也能连进来
+- ✨ **新增**：Netns 模式的代理端口同时支持 SOCKS5 和 HTTP，用户名和密码通用，回落代理接通时也一样（需要 gost v3）
 - 🔧 **修复**：菜单添加账户时，密码里的反斜杠和首尾空格会丢失；删除账户后默认账户会错指到别的账户。现在默认账户始终指向原来那一个，删的正是默认账户时改为第 1 个并提示；VPN 运行时不能删除账户；在 Windows 上编辑过的账户文件（CRLF）可以直接用
 - 🔧 **修复**：定时任务的 cron 表达式写错时，菜单会直接退出且不说原因。现在显示 crontab 给出的原因，留在菜单里，原有任务不变
 - 🔧 **修复**：启动前先按 `t`「只改本次」再按 `s` 改设置时，本次的临时值会被一起存进设置文件；命令行选项（如 `-P`）同样。现在 `s` 只保存你在 `s` 里改的项

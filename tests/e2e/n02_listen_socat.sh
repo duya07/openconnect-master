@@ -13,7 +13,7 @@ PROFILE=$(cl "sed -n 's/^RUN_PROFILE=//p' /src/oc_master.sh | cut -d'\"' -f2 | s
 cl_conf LISTEN=127.0.0.1,10.99.0.5,10.99.0.7
 OUT=$(cl 'ocm start 2>&1'); RC=$?
 check_eq "一个地址暂缺：start 退出码 0" 0 "$RC"
-check_has "列出已监听的地址" "SOCKS5 127.0.0.1:8585, 10.99.0.5:8585" "$OUT"
+check_has "列出已监听的地址" "SOCKS5 / HTTP 127.0.0.1:8585, 10.99.0.5:8585" "$OUT"
 check_has "说明哪个还没监听" "还没监听：10.99.0.7，出现后自动补上。" "$OUT"
 check "127.0.0.1 能用" at_vpn 127.0.0.1; check "10.99.0.5 能用" at_vpn 10.99.0.5
 check_eq "没填的本机地址连不上" "" "$(at 10.99.0.6)"
@@ -55,7 +55,7 @@ cl_conf LISTEN=10.99.0.9 WATCH=on SAMPLE_INTERVAL=5 DEGRADED_WAIT=30
 OUT=$(cl 'ocm start 2>&1'); RC=$?
 check_eq "全部暂缺：start 退出码 0" 0 "$RC"
 check_has "说清代理暂时不能用" "VPN 已连接，但监听地址都还没出现：10.99.0.9。代理暂时不能用，地址出现后自动补上。" "$OUT"
-check_lacks "不说 SOCKS5 可用" "VPN 已连接：SOCKS5" "$OUT"
+check_lacks "不说代理可用" "VPN 已连接：SOCKS5" "$OUT"
 sleep 100; S=$(cl 'cat /var/log/oc-master/samples.log')
 check_has "观察服务判为正常" " st=UP " "$(tail -n 1 <<<"$S")"
 check_lacks "观察服务不报 socks-not-listening" socks-not-listening "$S"; check_eq "没有因此重连" 0 "$(n_events ' SUP up session=2 ')"
