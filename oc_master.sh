@@ -2348,15 +2348,16 @@ cmd_start() { # $1=1 交互确认  $2=1 重启：确认和检查都通过后，�
     0) local eg=0; start_probe || eg=$?
        if [ $eg = 1 ]; then
          if [ "$EG_KIND" = extra ]; then log_warn "已登录 VPN，但附加探测地址访问不了。"; else log_warn "已登录 VPN，但访问不了公网。"; fi
-         if [ "${CFG[WATCH]}" = on ] && [ "${CFG[AUTO_RECONNECT]}" = on ]; then echo "   后台会继续重试，间隔逐步拉长到 1 小时。"
-         else echo "   当前设置不会自动重连。"; fi
+         if [ "${CFG[WATCH]}" != on ] || [ "${CFG[AUTO_RECONNECT]}" != on ]; then echo "   当前设置不会自动重连。"
+         elif ! systemctl is-active --quiet "$SVC_WATCH" 2>/dev/null; then echo "   观察服务没有运行，不会自动重连。"
+         else echo "   后台会继续重试，间隔逐步拉长到 1 小时。"; fi
          echo "   查原因：ocm doctor    放弃：ocm stop"
          [ "$job" = none ] || log_warn "保底任务保留：到时会自动停止 VPN。"
          ev "MARK ocm start result=no-egress probe=$EG_KIND:$EG_CODE"; return 4
        fi
        failsafe_cancel && log "连接稳定，已取消保底任务"
        start_result; return 0 ;;
-    2) log_warn "${START_TIMEOUT} 秒内还没连上，后台仍在按退避策略重试。查看：ocm status / ocm log tail；放弃：ocm stop"
+    2) log_warn "${START_TIMEOUT} 秒内还没连上，后台还在尝试。查看：ocm status / ocm log tail；放弃：ocm stop"
        [ "$job" = none ] || log_warn "保底任务保留：到时会自动停止 VPN。"; return 1 ;;
     *) log_err "启动失败（$(get_phase)）。完整输出：$LAUNCH_LOG"
        failsafe_cancel || true; return 1 ;;

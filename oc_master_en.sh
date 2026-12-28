@@ -2348,15 +2348,16 @@ cmd_start() { # $1=1 interactive confirmation  $2=1 restart: the running session
     0) local eg=0; start_probe || eg=$?
        if [ $eg = 1 ]; then
          if [ "$EG_KIND" = extra ]; then log_warn "Logged in to the VPN, but the extra probe URL cannot be reached."; else log_warn "Logged in to the VPN, but the internet cannot be reached."; fi
-         if [ "${CFG[WATCH]}" = on ] && [ "${CFG[AUTO_RECONNECT]}" = on ]; then echo "   Retries continue in the background, with intervals growing to 1 hour."
-         else echo "   Auto-reconnect is off in the current settings."; fi
+         if [ "${CFG[WATCH]}" != on ] || [ "${CFG[AUTO_RECONNECT]}" != on ]; then echo "   Auto-reconnect is off in the current settings."
+         elif ! systemctl is-active --quiet "$SVC_WATCH" 2>/dev/null; then echo "   The watch service is not running, so it will not reconnect automatically."
+         else echo "   Retries continue in the background, with intervals growing to 1 hour."; fi
          echo "   Find out why: ocm doctor    Give up: ocm stop"
          [ "$job" = none ] || log_warn "The failsafe job stays in place: it will stop the VPN automatically."
          ev "MARK ocm start result=no-egress probe=$EG_KIND:$EG_CODE"; return 4
        fi
        failsafe_cancel && log "Connection is stable, fallback job cancelled"
        start_result; return 0 ;;
-    2) log_warn "Not connected within ${START_TIMEOUT} seconds; still retrying with backoff in the background. Check: ocm status / ocm log tail; give up: ocm stop"
+    2) log_warn "Not connected within ${START_TIMEOUT} seconds; still trying in the background. Check: ocm status / ocm log tail; give up: ocm stop"
        [ "$job" = none ] || log_warn "The failsafe job stays in place: it will stop the VPN automatically."; return 1 ;;
     *) log_err "Start failed ($(get_phase)). Full output: $LAUNCH_LOG"
        failsafe_cancel || true; return 1 ;;
