@@ -521,6 +521,20 @@ setup_ssh_protect_routes() {
 }
 
 # --- Network Namespace 管理 ---
+# 给 netns 写 resolv.conf。netns 的回环是它自己的，宿主的 127.0.0.53（systemd-resolved）、127.0.0.11（Docker）在里面都不通，
+# 所以去掉回环地址；一个都不剩就用 systemd-resolved 记录的真实上游；再没有才用 8.8.8.8。search / options 行保留。$1=目标文件
+netns_write_resolv() {
+  local out="$1" f body
+  for f in /etc/resolv.conf /run/systemd/resolve/resolv.conf; do
+    [ -r "$f" ] || continue
+    if body=$(awk '
+      $1=="nameserver" { a=$2; gsub(/[][]/, "", a); if (a=="" || a ~ /^127\./ || a ~ /^::1(%|$)/) next; n++; print "nameserver " a; next }
+      $1=="search" || $1=="domain" || $1=="options" { print }
+      END { exit !n }' "$f"); then printf '%s\n' "$body" > "$out"; return; fi
+  done
+  echo "nameserver 8.8.8.8" > "$out"
+  ev "SUP netns-dns fallback=8.8.8.8 (no usable nameserver on host)"
+}
 # 宿主 FORWARD 策略是 DROP 时（装了 Docker / ufw 常见）netns 出不去网，所以给 veth 单独放行：出向全放，回向只放已建立的连接。
 # 带注释 ocm-netns，先删后插，所以重复启动不累积；cleanup_netns 里删净。仅 IPv4
 _ns_forward() { # add|del
@@ -544,7 +558,7 @@ setup_netns() {
   log_info "为 Netns 配置 DNS..."
   local netns_dir="/etc/netns/${NETNS_NAME}"
   mkdir -p "$netns_dir"
-  [ -r /etc/resolv.conf ] && cp /etc/resolv.conf "$netns_dir/resolv.conf" || echo "nameserver 8.8.8.8" > "$netns_dir/resolv.conf"
+  netns_write_resolv "$netns_dir/resolv.conf"
   
   "$IP_CMD" link add "${VETH_HOST}" type veth peer name "${VETH_NS}"
   "$IP_CMD" link set "${VETH_HOST}" up
@@ -1831,7 +1845,7 @@ sup_reset_net() {
         || { "$IP_CMD" -n "$NETNS_NAME" route replace default via "$VETH_HOST_IP" dev "$VETH_NS" 2>/dev/null && ev "SUP net-reset netns default route"; }
       local rf="/etc/netns/${NETNS_NAME}/resolv.conf"
       if grep -q 'VPNC_GENERATED' "$rf" 2>/dev/null; then
-        { [ -r /etc/resolv.conf ] && cp /etc/resolv.conf "$rf"; } || echo "nameserver 8.8.8.8" > "$rf"
+        netns_write_resolv "$rf"
         ev "SUP net-reset netns resolv.conf"
       fi ;;
     default)

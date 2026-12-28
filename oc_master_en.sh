@@ -521,6 +521,20 @@ setup_ssh_protect_routes() {
 }
 
 # --- Network Namespace management ---
+# Write the netns resolv.conf. The netns has its own loopback, so the host's 127.0.0.53 (systemd-resolved) or 127.0.0.11 (Docker) is unreachable from inside;
+# loopback servers are dropped. If none is left, use the real upstreams recorded by systemd-resolved, and 8.8.8.8 only as the last resort. search / options lines are kept. $1=target file
+netns_write_resolv() {
+  local out="$1" f body
+  for f in /etc/resolv.conf /run/systemd/resolve/resolv.conf; do
+    [ -r "$f" ] || continue
+    if body=$(awk '
+      $1=="nameserver" { a=$2; gsub(/[][]/, "", a); if (a=="" || a ~ /^127\./ || a ~ /^::1(%|$)/) next; n++; print "nameserver " a; next }
+      $1=="search" || $1=="domain" || $1=="options" { print }
+      END { exit !n }' "$f"); then printf '%s\n' "$body" > "$out"; return; fi
+  done
+  echo "nameserver 8.8.8.8" > "$out"
+  ev "SUP netns-dns fallback=8.8.8.8 (no usable nameserver on host)"
+}
 # With a DROP policy on the host FORWARD chain (common with Docker / ufw) the netns cannot get out, so allow the veth explicitly: all outbound, inbound only for established connections.
 # Tagged ocm-netns and deleted before being inserted, so repeated starts do not pile up; cleanup_netns removes them. IPv4 only
 _ns_forward() { # add|del
@@ -544,7 +558,7 @@ setup_netns() {
   log_info "Configuring DNS for Netns..."
   local netns_dir="/etc/netns/${NETNS_NAME}"
   mkdir -p "$netns_dir"
-  [ -r /etc/resolv.conf ] && cp /etc/resolv.conf "$netns_dir/resolv.conf" || echo "nameserver 8.8.8.8" > "$netns_dir/resolv.conf"
+  netns_write_resolv "$netns_dir/resolv.conf"
   
   "$IP_CMD" link add "${VETH_HOST}" type veth peer name "${VETH_NS}"
   "$IP_CMD" link set "${VETH_HOST}" up
@@ -1831,7 +1845,7 @@ sup_reset_net() {
         || { "$IP_CMD" -n "$NETNS_NAME" route replace default via "$VETH_HOST_IP" dev "$VETH_NS" 2>/dev/null && ev "SUP net-reset netns default route"; }
       local rf="/etc/netns/${NETNS_NAME}/resolv.conf"
       if grep -q 'VPNC_GENERATED' "$rf" 2>/dev/null; then
-        { [ -r /etc/resolv.conf ] && cp /etc/resolv.conf "$rf"; } || echo "nameserver 8.8.8.8" > "$rf"
+        netns_write_resolv "$rf"
         ev "SUP net-reset netns resolv.conf"
       fi ;;
     default)
