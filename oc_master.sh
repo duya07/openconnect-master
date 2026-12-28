@@ -109,7 +109,7 @@ fmt_dur() { # 秒 → 1d02h03m / 1h02m03s / 2m03s / 5s
 }
 # 脱敏：密码/口令/cookie/会话令牌一律替换（openconnect 的 HTTP 交互里可能出现 DSID 等）
 redact() {
-  sed -E 's/((proxy-)?authorization[[:space:]]*[:=][[:space:]]*).*/\1<redacted>/I; s/((pass(word|wd)?|cookie|DSID|DSFirstAccess|DSLastAccess|DSSignInURL|token|secret|authorization|SOCKS_PASS)[[:space:]]*[:=][[:space:]]*)[^[:space:];&]+/\1<redacted>/Ig'
+  sed -E 's/((proxy-)?authorization[[:space:]]*[:=][[:space:]]*).*/\1<redacted>/I; s/((set-)?cookie:[[:space:]]*).*/\1<redacted>/I; s/((pass(word|wd)?|cookie|DSID|DSFirstAccess|DSLastAccess|DSSignInURL|token|secret|authorization|SOCKS_PASS)[[:space:]]*[:=][[:space:]]*)[^[:space:];&]+/\1<redacted>/Ig'
 }
 # 进程参数打码：URL 里的 用户:密码@ 和 ? 之后，以及 openconnect 直接带凭据的参数。
 # $1=oc：整段都是 openconnect 的参数（附加参数的显示用）；否则（快照）-p / -C / -F 只在 openconnect 的命令行里遮，别的命令的 -p 不动

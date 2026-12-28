@@ -109,7 +109,7 @@ fmt_dur() { # seconds -> 1d02h03m / 1h02m03s / 2m03s / 5s
 }
 # Redaction: passwords/passphrases/cookies/session tokens are always replaced (openconnect HTTP exchanges may contain DSID etc.)
 redact() {
-  sed -E 's/((proxy-)?authorization[[:space:]]*[:=][[:space:]]*).*/\1<redacted>/I; s/((pass(word|wd)?|cookie|DSID|DSFirstAccess|DSLastAccess|DSSignInURL|token|secret|authorization|SOCKS_PASS)[[:space:]]*[:=][[:space:]]*)[^[:space:];&]+/\1<redacted>/Ig'
+  sed -E 's/((proxy-)?authorization[[:space:]]*[:=][[:space:]]*).*/\1<redacted>/I; s/((set-)?cookie:[[:space:]]*).*/\1<redacted>/I; s/((pass(word|wd)?|cookie|DSID|DSFirstAccess|DSLastAccess|DSSignInURL|token|secret|authorization|SOCKS_PASS)[[:space:]]*[:=][[:space:]]*)[^[:space:];&]+/\1<redacted>/Ig'
 }
 # Mask process arguments: user:pass@ and everything after ? in URLs, and openconnect options that carry credentials.
 # $1=oc: the whole text is openconnect arguments (display of extra args); otherwise (snapshots) -p / -C / -F are masked only on openconnect command lines, so the -p of other commands stays

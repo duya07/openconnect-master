@@ -41,4 +41,11 @@ check_eq "大小写不限" "proxy-authorization: $R" "$(red 'proxy-authorization
 check_eq "只影响这一行" "Authorization: $R
 Connected as 10.0.0.2" "$(red 'Authorization: Basic LEAK
 Connected as 10.0.0.2')"
+check_eq "Cookie 头：一行多个 cookie 全部遮住" "> Cookie: $R" "$(red '> Cookie: a=LEAK1; webvpn=LEAK2; webvpnc=LEAK3')"
+check_eq "Set-Cookie 头：连同 path / secure 遮到行尾" "< Set-Cookie: $R" "$(red '< Set-Cookie: webvpn=LEAK1; path=/; secure; x=LEAK2')"
+check_eq "Cookie 头：大小写不限" "set-cookie: $R" "$(red 'set-cookie: a=LEAK1; DSID2=LEAK2')"
+check_eq "Cookie 头：只影响这一行" "Cookie: $R
+Connected as 10.0.0.2; mtu 1400" "$(red 'Cookie: a=LEAK1; b=LEAK2
+Connected as 10.0.0.2; mtu 1400')"
+check_eq "cookie=值 仍按原规则，只遮这一个值" "cookie=$R; path=/x" "$(red 'cookie=LEAK1; path=/x')"
 finish
