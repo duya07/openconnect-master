@@ -27,7 +27,7 @@ wid() { python3 -c 'import sys,unicodedata as u; print(max([sum(2 if u.east_asia
 head_ok() { local t n; t=$(sed '/^$/,$d' <<<"$R"); n=$(wc -l <<<"$t"); check "$1：结论不超过 12 行（$n 行）、44 列（$(wid <<<"$t") 列）" [ "$n" -le 12 -a "$(wid <<<"$t")" -le 44 ]; }
 
 # --full 与改动前逐字一致
-cp /tests/unit/report/events.log "$EV"; NOW=100000 rep 7 --full > /tmp/full
+cp /tests/unit/report/events.txt "$EV"; NOW=100000 rep 7 --full > /tmp/full
 check "--full 与改动前逐字一致" cmp /tests/unit/report/full.$OCM_LANG /tmp/full
 NOW=100000 rep --full 7 > /tmp/full2; check "参数顺序不影响" cmp /tmp/full /tmp/full2
 R=$(NOW=100000 rep 7); F=$(cat /tmp/full); head_ok "综合日志"

@@ -1,0 +1,150 @@
+2023-11-14T22:13:20+0000 e=1700000000 WATCH start v8.3.0 pid=1 interval=30s
+2023-11-14T22:13:20+0000 e=1700000000 STATUS from=INIT to=UP heal=0 held=0 held_h=x session_age=- session_age_h=x session_pid=- reason=ok oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T00:13:20+0000 e=1700007200 SUP planned-restart session=0 age=7100 limit=6600 limit_h=1h50m00s pid=101
+2023-11-15T00:13:22+0000 e=1700007202 SUP exit session=0 rc=0 kind=planned session_age=7100 session_age_h=x was_up=1
+2023-11-15T00:13:23+0000 e=1700007203 STATUS from=UP to=DOWN heal=1 held=7203 held_h=x session_age=7100 session_age_h=x session_pid=101 reason=openconnect-gone(state-file-still-present) oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T00:15:00+0000 e=1700007300 SUP up session=1 took=5s pid=102
+2023-11-15T00:15:01+0000 e=1700007301 CHANGE OCPID:101->102 TUNIP:10.0.0.0->10.0.0.1
+2023-11-15T00:15:01+0000 e=1700007301 OC ESP session established
+2023-11-15T00:15:10+0000 e=1700007310 STATUS from=DOWN to=STARTING heal=0 held=107 held_h=x session_age=5 session_age_h=x session_pid=102 reason=tun-missing oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T00:15:20+0000 e=1700007320 STATUS from=STARTING to=UP heal=0 held=10 held_h=x session_age=- session_age_h=x session_pid=- reason=ok oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T00:15:20+0000 e=1700007320 RECOVERED outage=117
+2023-11-15T01:15:00+0000 e=1700010900 SESSION age_mark=1h00m00s age=3601 pid=102 status=UP
+2023-11-15T02:13:23+0000 e=1700014403 STATUS from=UP to=DOWN heal=1 held=7083 held_h=x session_age=7200 session_age_h=x session_pid=102 reason=openconnect-gone(state-file-still-present) oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T02:13:24+0000 e=1700014404 SUP exit session=1 rc=1 kind=server-terminated session_age=7200 session_age_h=x was_up=1
+2023-11-15T02:13:24+0000 e=1700014404 OC Server terminated connection: session expired
+2023-11-15T02:15:00+0000 e=1700014500 SUP up session=2 took=5s pid=103
+2023-11-15T02:15:01+0000 e=1700014501 CHANGE OCPID:102->103 TUNIP:10.0.0.1->10.0.0.2
+2023-11-15T02:15:01+0000 e=1700014501 OC ESP session established
+2023-11-15T02:15:10+0000 e=1700014510 STATUS from=DOWN to=STARTING heal=0 held=107 held_h=x session_age=5 session_age_h=x session_pid=103 reason=tun-missing oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T02:15:20+0000 e=1700014520 STATUS from=STARTING to=UP heal=0 held=10 held_h=x session_age=- session_age_h=x session_pid=- reason=ok oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T02:15:20+0000 e=1700014520 RECOVERED outage=117
+2023-11-15T03:15:00+0000 e=1700018100 SESSION age_mark=1h00m00s age=3601 pid=103 status=UP
+2023-11-15T03:16:40+0000 e=1700018200 MARK note 1
+2023-11-15T04:13:23+0000 e=1700021603 STATUS from=UP to=DEGRADED heal=0 held=7083 held_h=x session_age=300 session_age_h=x session_pid=103 reason=no-egress(public:000) oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T04:14:53+0000 e=1700021693 WATCH restart-request reason=degraded-90s:no-egress(public:000) n=1 next=5m00s pid=103
+2023-11-15T04:14:55+0000 e=1700021695 STATUS from=DEGRADED to=DOWN heal=1 held=92 held_h=x session_age=392 session_age_h=x session_pid=103 reason=openconnect-gone(state-file-still-present) oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T04:14:56+0000 e=1700021696 SUP exit session=2 rc=0 kind=watch-request session_age=392 session_age_h=x was_up=1
+2023-11-15T04:15:00+0000 e=1700021700 SUP up session=3 took=5s pid=104
+2023-11-15T04:15:01+0000 e=1700021701 CHANGE OCPID:103->104 TUNIP:10.0.0.2->10.0.0.3
+2023-11-15T04:15:01+0000 e=1700021701 OC ESP session established
+2023-11-15T04:15:10+0000 e=1700021710 STATUS from=DOWN to=STARTING heal=0 held=15 held_h=x session_age=5 session_age_h=x session_pid=104 reason=tun-missing oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T04:15:20+0000 e=1700021720 STATUS from=STARTING to=UP heal=0 held=10 held_h=x session_age=- session_age_h=x session_pid=- reason=ok oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T04:15:20+0000 e=1700021720 RECOVERED outage=117
+2023-11-15T05:15:00+0000 e=1700025300 SESSION age_mark=1h00m00s age=3601 pid=104 status=UP
+2023-11-15T06:13:20+0000 e=1700028800 SUP planned-restart session=3 age=7100 limit=6600 limit_h=1h50m00s pid=104
+2023-11-15T06:13:22+0000 e=1700028802 SUP exit session=3 rc=0 kind=planned session_age=7100 session_age_h=x was_up=1
+2023-11-15T06:13:23+0000 e=1700028803 STATUS from=UP to=DOWN heal=1 held=7083 held_h=x session_age=7100 session_age_h=x session_pid=104 reason=openconnect-gone(state-file-still-present) oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T06:15:00+0000 e=1700028900 SUP up session=4 took=5s pid=105
+2023-11-15T06:15:01+0000 e=1700028901 CHANGE OCPID:104->105 TUNIP:10.0.0.3->10.0.0.4
+2023-11-15T06:15:01+0000 e=1700028901 OC ESP session established
+2023-11-15T06:15:10+0000 e=1700028910 STATUS from=DOWN to=STARTING heal=0 held=107 held_h=x session_age=5 session_age_h=x session_pid=105 reason=tun-missing oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T06:15:20+0000 e=1700028920 STATUS from=STARTING to=UP heal=0 held=10 held_h=x session_age=- session_age_h=x session_pid=- reason=ok oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T06:15:20+0000 e=1700028920 RECOVERED outage=117
+2023-11-15T07:15:00+0000 e=1700032500 SESSION age_mark=1h00m00s age=3601 pid=105 status=UP
+2023-11-15T07:16:40+0000 e=1700032600 MARK note 3
+2023-11-15T08:13:23+0000 e=1700036003 STATUS from=UP to=DOWN heal=1 held=7083 held_h=x session_age=7200 session_age_h=x session_pid=105 reason=openconnect-gone(state-file-still-present) oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T08:13:24+0000 e=1700036004 SUP exit session=4 rc=1 kind=server-terminated session_age=7200 session_age_h=x was_up=1
+2023-11-15T08:13:24+0000 e=1700036004 OC Server terminated connection: session expired
+2023-11-15T08:15:00+0000 e=1700036100 SUP up session=5 took=5s pid=106
+2023-11-15T08:15:01+0000 e=1700036101 CHANGE OCPID:105->106 TUNIP:10.0.0.4->10.0.0.5
+2023-11-15T08:15:01+0000 e=1700036101 OC ESP session established
+2023-11-15T08:15:10+0000 e=1700036110 STATUS from=DOWN to=STARTING heal=0 held=107 held_h=x session_age=5 session_age_h=x session_pid=106 reason=tun-missing oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T08:15:20+0000 e=1700036120 STATUS from=STARTING to=UP heal=0 held=10 held_h=x session_age=- session_age_h=x session_pid=- reason=ok oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T08:15:20+0000 e=1700036120 RECOVERED outage=117
+2023-11-15T09:15:00+0000 e=1700039700 SESSION age_mark=1h00m00s age=3601 pid=106 status=UP
+2023-11-15T10:13:23+0000 e=1700043203 STATUS from=UP to=DEGRADED heal=0 held=7083 held_h=x session_age=300 session_age_h=x session_pid=106 reason=no-egress(public:000) oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T10:14:53+0000 e=1700043293 WATCH restart-request reason=degraded-90s:no-egress(public:000) n=1 next=5m00s pid=106
+2023-11-15T10:14:55+0000 e=1700043295 STATUS from=DEGRADED to=DOWN heal=1 held=92 held_h=x session_age=392 session_age_h=x session_pid=106 reason=openconnect-gone(state-file-still-present) oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T10:14:56+0000 e=1700043296 SUP exit session=5 rc=0 kind=watch-request session_age=392 session_age_h=x was_up=1
+2023-11-15T10:15:00+0000 e=1700043300 SUP up session=6 took=5s pid=107
+2023-11-15T10:15:01+0000 e=1700043301 CHANGE OCPID:106->107 TUNIP:10.0.0.5->10.0.0.6
+2023-11-15T10:15:01+0000 e=1700043301 OC ESP session established
+2023-11-15T10:15:10+0000 e=1700043310 STATUS from=DOWN to=STARTING heal=0 held=15 held_h=x session_age=5 session_age_h=x session_pid=107 reason=tun-missing oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T10:15:20+0000 e=1700043320 STATUS from=STARTING to=UP heal=0 held=10 held_h=x session_age=- session_age_h=x session_pid=- reason=ok oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T10:15:20+0000 e=1700043320 RECOVERED outage=117
+2023-11-15T11:15:00+0000 e=1700046900 SESSION age_mark=1h00m00s age=3601 pid=107 status=UP
+2023-11-15T11:16:40+0000 e=1700047000 MARK note 5
+2023-11-15T12:13:20+0000 e=1700050400 SUP planned-restart session=6 age=7100 limit=6600 limit_h=1h50m00s pid=107
+2023-11-15T12:13:22+0000 e=1700050402 SUP exit session=6 rc=0 kind=planned session_age=7100 session_age_h=x was_up=1
+2023-11-15T12:13:23+0000 e=1700050403 STATUS from=UP to=DOWN heal=1 held=7083 held_h=x session_age=7100 session_age_h=x session_pid=107 reason=openconnect-gone(state-file-still-present) oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T12:15:00+0000 e=1700050500 SUP up session=7 took=5s pid=108
+2023-11-15T12:15:01+0000 e=1700050501 CHANGE OCPID:107->108 TUNIP:10.0.0.6->10.0.0.7
+2023-11-15T12:15:01+0000 e=1700050501 OC ESP session established
+2023-11-15T12:15:10+0000 e=1700050510 STATUS from=DOWN to=STARTING heal=0 held=107 held_h=x session_age=5 session_age_h=x session_pid=108 reason=tun-missing oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T12:15:20+0000 e=1700050520 STATUS from=STARTING to=UP heal=0 held=10 held_h=x session_age=- session_age_h=x session_pid=- reason=ok oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T12:15:20+0000 e=1700050520 RECOVERED outage=117
+2023-11-15T13:15:00+0000 e=1700054100 SESSION age_mark=1h00m00s age=3601 pid=108 status=UP
+2023-11-15T14:13:23+0000 e=1700057603 STATUS from=UP to=DOWN heal=1 held=7083 held_h=x session_age=7200 session_age_h=x session_pid=108 reason=openconnect-gone(state-file-still-present) oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T14:13:24+0000 e=1700057604 SUP exit session=7 rc=1 kind=server-terminated session_age=7200 session_age_h=x was_up=1
+2023-11-15T14:13:24+0000 e=1700057604 OC Server terminated connection: session expired
+2023-11-15T14:15:00+0000 e=1700057700 SUP up session=8 took=5s pid=109
+2023-11-15T14:15:01+0000 e=1700057701 CHANGE OCPID:108->109 TUNIP:10.0.0.7->10.0.0.8
+2023-11-15T14:15:01+0000 e=1700057701 OC ESP session established
+2023-11-15T14:15:10+0000 e=1700057710 STATUS from=DOWN to=STARTING heal=0 held=107 held_h=x session_age=5 session_age_h=x session_pid=109 reason=tun-missing oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T14:15:20+0000 e=1700057720 STATUS from=STARTING to=UP heal=0 held=10 held_h=x session_age=- session_age_h=x session_pid=- reason=ok oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T14:15:20+0000 e=1700057720 RECOVERED outage=117
+2023-11-15T15:15:00+0000 e=1700061300 SESSION age_mark=1h00m00s age=3601 pid=109 status=UP
+2023-11-15T15:16:40+0000 e=1700061400 MARK note 7
+2023-11-15T16:13:23+0000 e=1700064803 STATUS from=UP to=DEGRADED heal=0 held=7083 held_h=x session_age=300 session_age_h=x session_pid=109 reason=no-egress(public:000) oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T16:14:53+0000 e=1700064893 WATCH restart-request reason=degraded-90s:no-egress(public:000) n=1 next=5m00s pid=109
+2023-11-15T16:14:55+0000 e=1700064895 STATUS from=DEGRADED to=DOWN heal=1 held=92 held_h=x session_age=392 session_age_h=x session_pid=109 reason=openconnect-gone(state-file-still-present) oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T16:14:56+0000 e=1700064896 SUP exit session=8 rc=0 kind=watch-request session_age=392 session_age_h=x was_up=1
+2023-11-15T16:15:00+0000 e=1700064900 SUP up session=9 took=5s pid=110
+2023-11-15T16:15:01+0000 e=1700064901 CHANGE OCPID:109->110 TUNIP:10.0.0.8->10.0.0.9
+2023-11-15T16:15:01+0000 e=1700064901 OC ESP session established
+2023-11-15T16:15:10+0000 e=1700064910 STATUS from=DOWN to=STARTING heal=0 held=15 held_h=x session_age=5 session_age_h=x session_pid=110 reason=tun-missing oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T16:15:20+0000 e=1700064920 STATUS from=STARTING to=UP heal=0 held=10 held_h=x session_age=- session_age_h=x session_pid=- reason=ok oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T16:15:20+0000 e=1700064920 RECOVERED outage=117
+2023-11-15T17:15:00+0000 e=1700068500 SESSION age_mark=1h00m00s age=3601 pid=110 status=UP
+2023-11-15T18:13:20+0000 e=1700072000 SUP planned-restart session=9 age=7100 limit=6600 limit_h=1h50m00s pid=110
+2023-11-15T18:13:22+0000 e=1700072002 SUP exit session=9 rc=0 kind=planned session_age=7100 session_age_h=x was_up=1
+2023-11-15T18:13:23+0000 e=1700072003 STATUS from=UP to=DOWN heal=1 held=7083 held_h=x session_age=7100 session_age_h=x session_pid=110 reason=openconnect-gone(state-file-still-present) oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T18:15:00+0000 e=1700072100 SUP up session=10 took=5s pid=111
+2023-11-15T18:15:01+0000 e=1700072101 CHANGE OCPID:110->111 TUNIP:10.0.0.9->10.0.0.10
+2023-11-15T18:15:01+0000 e=1700072101 OC ESP session established
+2023-11-15T18:15:10+0000 e=1700072110 STATUS from=DOWN to=STARTING heal=0 held=107 held_h=x session_age=5 session_age_h=x session_pid=111 reason=tun-missing oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T18:15:20+0000 e=1700072120 STATUS from=STARTING to=UP heal=0 held=10 held_h=x session_age=- session_age_h=x session_pid=- reason=ok oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T18:15:20+0000 e=1700072120 RECOVERED outage=117
+2023-11-15T19:15:00+0000 e=1700075700 SESSION age_mark=1h00m00s age=3601 pid=111 status=UP
+2023-11-15T19:16:40+0000 e=1700075800 MARK note 9
+2023-11-15T20:13:23+0000 e=1700079203 STATUS from=UP to=DOWN heal=1 held=7083 held_h=x session_age=7200 session_age_h=x session_pid=111 reason=openconnect-gone(state-file-still-present) oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T20:13:24+0000 e=1700079204 SUP exit session=10 rc=1 kind=server-terminated session_age=7200 session_age_h=x was_up=1
+2023-11-15T20:13:24+0000 e=1700079204 OC Server terminated connection: session expired
+2023-11-15T20:15:00+0000 e=1700079300 SUP up session=11 took=5s pid=112
+2023-11-15T20:15:01+0000 e=1700079301 CHANGE OCPID:111->112 TUNIP:10.0.0.10->10.0.0.11
+2023-11-15T20:15:01+0000 e=1700079301 OC ESP session established
+2023-11-15T20:15:10+0000 e=1700079310 STATUS from=DOWN to=STARTING heal=0 held=107 held_h=x session_age=5 session_age_h=x session_pid=112 reason=tun-missing oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T20:15:20+0000 e=1700079320 STATUS from=STARTING to=UP heal=0 held=10 held_h=x session_age=- session_age_h=x session_pid=- reason=ok oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T20:15:20+0000 e=1700079320 RECOVERED outage=117
+2023-11-15T21:15:00+0000 e=1700082900 SESSION age_mark=1h00m00s age=3601 pid=112 status=UP
+2023-11-15T22:13:23+0000 e=1700086403 STATUS from=UP to=DEGRADED heal=0 held=7083 held_h=x session_age=300 session_age_h=x session_pid=112 reason=no-egress(public:000) oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T22:14:53+0000 e=1700086493 WATCH restart-request reason=degraded-90s:no-egress(public:000) n=1 next=5m00s pid=112
+2023-11-15T22:14:55+0000 e=1700086495 STATUS from=DEGRADED to=DOWN heal=1 held=92 held_h=x session_age=392 session_age_h=x session_pid=112 reason=openconnect-gone(state-file-still-present) oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T22:14:56+0000 e=1700086496 SUP exit session=11 rc=0 kind=watch-request session_age=392 session_age_h=x was_up=1
+2023-11-15T22:15:00+0000 e=1700086500 SUP up session=12 took=5s pid=113
+2023-11-15T22:15:01+0000 e=1700086501 CHANGE OCPID:112->113 TUNIP:10.0.0.11->10.0.0.12
+2023-11-15T22:15:01+0000 e=1700086501 OC ESP session established
+2023-11-15T22:15:10+0000 e=1700086510 STATUS from=DOWN to=STARTING heal=0 held=15 held_h=x session_age=5 session_age_h=x session_pid=113 reason=tun-missing oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T22:15:20+0000 e=1700086520 STATUS from=STARTING to=UP heal=0 held=10 held_h=x session_age=- session_age_h=x session_pid=- reason=ok oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-15T22:15:20+0000 e=1700086520 RECOVERED outage=117
+2023-11-15T23:15:00+0000 e=1700090100 SESSION age_mark=1h00m00s age=3601 pid=113 status=UP
+2023-11-15T23:16:40+0000 e=1700090200 MARK note 11
+2023-11-16T00:13:20+0000 e=1700093600 SUP planned-restart session=12 age=7100 limit=6600 limit_h=1h50m00s pid=113
+2023-11-16T00:13:22+0000 e=1700093602 SUP exit session=12 rc=0 kind=planned session_age=7100 session_age_h=x was_up=1
+2023-11-16T00:13:23+0000 e=1700093603 STATUS from=UP to=DOWN heal=1 held=7083 held_h=x session_age=7100 session_age_h=x session_pid=113 reason=openconnect-gone(state-file-still-present) oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-16T00:15:00+0000 e=1700093700 SUP up session=13 took=5s pid=114
+2023-11-16T00:15:01+0000 e=1700093701 CHANGE OCPID:113->114 TUNIP:10.0.0.12->10.0.0.13
+2023-11-16T00:15:01+0000 e=1700093701 OC ESP session established
+2023-11-16T00:15:10+0000 e=1700093710 STATUS from=DOWN to=STARTING heal=0 held=107 held_h=x session_age=5 session_age_h=x session_pid=114 reason=tun-missing oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-16T00:15:20+0000 e=1700093720 STATUS from=STARTING to=UP heal=0 held=10 held_h=x session_age=- session_age_h=x session_pid=- reason=ok oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-16T00:15:20+0000 e=1700093720 RECOVERED outage=117
+2023-11-16T01:15:00+0000 e=1700097300 SESSION age_mark=1h00m00s age=3601 pid=114 status=UP
+2023-11-16T01:20:00+0000 e=1700097600 SUP fallback on proxy=bak addr=192.0.2.1:1080
+2023-11-16T01:21:40+0000 e=1700097700 SUP fallback off reason=up proxy=bak dur=100 dur_h=1m40s
+2023-11-16T01:21:41+0000 e=1700097701 SUP fallback unavailable want=auto
+2023-11-16T01:23:20+0000 e=1700097800 MARK AUTOHEAL trigger x
+2023-11-16T01:23:21+0000 e=1700097801 MARK AUTOHEAL result=ok
+2023-11-16T01:25:00+0000 e=1700097900 MARK ocm stop: 人工停止 by=root
+2023-11-16T01:25:03+0000 e=1700097903 STATUS from=UP to=STOPPED heal=0 held=4183 held_h=x session_age=4000 session_age_h=x session_pid=114 reason=ok oc=- tun=-/- socks=- gwtcp=5ms
+2023-11-16T01:25:04+0000 e=1700097904 SUP stop reason=requested sessions=14
