@@ -44,6 +44,7 @@ RESTART_REQ="${RUN_DIR}/restart-request" # watch process requests a soft reconne
 PLANNED_REQ="${RUN_DIR}/planned-restart" # planned restart started by the supervisor itself (vs. server termination / soft reconnect)
 FB_STATE_FILE="${RUN_DIR}/fallback"          # exists while falling back: start-time IP:port display-name
 FB_GOST_PID_FILE="${RUN_DIR}/fallback-gost.pid"
+EGRESS_BAD="${RUN_DIR}/egress-bad"           # present while logged in without internet access: time and reason. The supervisor then uses a fallback proxy
 FB_YAML="${RUN_DIR}/fallback-gost.yaml"      # config of the fallback gost (600, contains proxy passwords; deleted as soon as gost has started)
 MAIN_YAML="${RUN_DIR}/main-gost.yaml"        # config of the main gost (600, contains the SOCKS5 password; deleted once gost has started)
 FAILSAFE_JOB="${RUN_DIR}/failsafe.job"   # number of the Default mode failsafe job (at) (600)
@@ -2301,7 +2302,7 @@ _supervise() {
   if ! account_load "${CFG[ACCOUNT]}"; then set_phase failed:account; ev "SUP fail reason=account"; exit 3; fi
   GW_NAME=$(gw_host_of "${CFG[ACCOUNT]}")
   sup_log "Account: ${VPN_DESC} (protocol $(sup_proto))  Mode: ${CFG[MODE]}  Data channel: ${CFG[DATA_CHANNEL]}"
-  if ! sup_wait_net; then ev "SUP stop reason=requested sessions=0"; set_phase stopped; sup_log "Stopped (requested)"; exit 0; fi
+  if ! sup_wait_net; then rm -f "$EGRESS_BAD"; ev "SUP stop reason=requested sessions=0"; set_phase stopped; sup_log "Stopped (requested)"; exit 0; fi
 
   case "${CFG[MODE]}" in
     netns)
@@ -2399,7 +2400,7 @@ _supervise() {
   fi
   [ "$FB_MODE" = 1 ] && { _fb_disengage stop; _fb_stop_gost; }
   _teardown_session >/dev/null 2>&1
-  rm -f "$RESTART_REQ" "$PLANNED_REQ" "$PID_FILE"
+  rm -f "$RESTART_REQ" "$PLANNED_REQ" "$PID_FILE" "$EGRESS_BAD"
   ev "SUP stop reason=${PAUSED_REASON:-requested} sessions=$SESSION_N"
   set_phase "${PAUSED_REASON:-stopped}"
   sup_log "Stopped (${PAUSED_REASON:-requested})"
@@ -2510,7 +2511,7 @@ cmd_start() { # $1=1 interactive confirmation  $2=1 restart: the running session
   LAUNCH_LOG="$LAUNCH_DIR/$(date +%Y%m%d-%H%M%S)-start.log"; : > "$LAUNCH_LOG"; chmod 640 "$LAUNCH_LOG"
   run_profile_write
   install_units || return 1
-  rm -f "$PHASE_FILE" "$RESTART_REQ"
+  rm -f "$PHASE_FILE" "$RESTART_REQ" "$EGRESS_BAD"
   ev "MARK ocm start mode=${CFG[MODE]} account=${CFG[ACCOUNT]} channel=${CFG[DATA_CHANNEL]} port=${CFG[SOCKS_PORT]} by=${SUDO_USER:-$(id -un)}"
 
   # Default global mode: fallback rollback (if broken routes cut off SSH, stop automatically after 3 minutes)
@@ -2608,7 +2609,7 @@ cmd_stop() {
   if is_vpn_running || [ -f "$STATE_FILE" ] || [ -f "$GOST_PID_FILE" ] || [ -f "$SOCAT_PID_FILE" ] || [ -f "$HOSTNET_SAVED" ] || [ -e "/run/netns/$NETNS_NAME" ]; then
     _teardown_session
   fi
-  rm -f "$RESTART_REQ"
+  rm -f "$RESTART_REQ" "$EGRESS_BAD"
   # Only after stopping, and only if it really stopped: otherwise the failsafe job has to stay
   svc_active || is_vpn_running || failsafe_cancel || true
   log "VPN stopped."
@@ -3077,6 +3078,12 @@ outage_step() {
   outage_save
   return $due
 }
+# Ask the supervisor for a fallback proxy when the only fault is missing internet access and the kill switch is a fallback proxy. $1=reason. A failing extra URL does not count: usually that is one single site
+egress_bad_note() {
+  [[ "$1" =~ ^no-egress\(public:[^,]*\)$ ]] && [ "${ST_MODE:-}" = netns ] && grep -qx 'KILL_SWITCH=proxy' "$STATE_FILE" 2>/dev/null || return 0
+  egress_bad_write "$1"
+}
+egress_bad_write() { ( umask 077; printf '%s %s\n' "$(now_s)" "$1" > "$EGRESS_BAD.tmp" ) 2>/dev/null && mv -f "$EGRESS_BAD.tmp" "$EGRESS_BAD"; }
 outage_kicked() { OUT_LEVEL=$((OUT_LEVEL+1)); OUT_KICK=$1; outage_save; }
 # For the status pages: one line when logged in but no traffic gets through; returns 1 otherwise. $1=inserted before the parenthesis (line break for narrow screens, optional)
 # Only while the VPN is up and the watch service runs: during a reconnect nothing is logged in, and once the watch service stops the outage record it left is out of date
@@ -3199,6 +3206,7 @@ _watch_loop() {
       if [ $due = 1 ]; then outage_kicked "$now"; req=pace; want="degraded-$((now - OUT_START))s:${REASON} n=$OUT_LEVEL next=$(fmt_dur $(( $(outage_due) - now )))"
       elif [ "$status" = FALLBACK ] && [ $((now - since)) -ge 20 ] && [ $((now - LAST_KICK)) -ge 120 ]; then LAST_KICK=$now; req=fallback; want="fallback:${REASON}"; fi
       if [ -n "$want" ]; then
+        [ "$req" != pace ] || egress_bad_note "$REASON"
         printf '%s %s\n' "$req" "$want" > "$RESTART_REQ"; kill -TERM "$S_OCPID" 2>/dev/null
         ev "WATCH restart-request reason=$want pid=$S_OCPID"
       fi

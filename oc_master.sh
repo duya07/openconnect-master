@@ -44,6 +44,7 @@ RESTART_REQ="${RUN_DIR}/restart-request" # 观察进程请求软重连
 PLANNED_REQ="${RUN_DIR}/planned-restart" # supervisor 自己发起的定时重连（区分于服务器终止/软重连）
 FB_STATE_FILE="${RUN_DIR}/fallback"          # 正在回落时存在：起始时间 IP:端口 显示名
 FB_GOST_PID_FILE="${RUN_DIR}/fallback-gost.pid"
+EGRESS_BAD="${RUN_DIR}/egress-bad"           # 能登录但出不了公网时存在：时间 原因。supervisor 见到它就走回落代理
 FB_YAML="${RUN_DIR}/fallback-gost.yaml"      # 回落 gost 的配置（600，含代理密码；gost 启动后即删除）
 MAIN_YAML="${RUN_DIR}/main-gost.yaml"        # 主代理 gost 的配置（600，含 SOCKS5 密码；gost 启动后即删除）
 FAILSAFE_JOB="${RUN_DIR}/failsafe.job"   # 整机模式保底任务（at）的任务号（600）
@@ -2301,7 +2302,7 @@ _supervise() {
   if ! account_load "${CFG[ACCOUNT]}"; then set_phase failed:account; ev "SUP fail reason=account"; exit 3; fi
   GW_NAME=$(gw_host_of "${CFG[ACCOUNT]}")
   sup_log "账户：${VPN_DESC}（协议 $(sup_proto)）  模式：${CFG[MODE]}  数据通道：${CFG[DATA_CHANNEL]}"
-  if ! sup_wait_net; then ev "SUP stop reason=requested sessions=0"; set_phase stopped; sup_log "已停止（requested）"; exit 0; fi
+  if ! sup_wait_net; then rm -f "$EGRESS_BAD"; ev "SUP stop reason=requested sessions=0"; set_phase stopped; sup_log "已停止（requested）"; exit 0; fi
 
   case "${CFG[MODE]}" in
     netns)
@@ -2399,7 +2400,7 @@ _supervise() {
   fi
   [ "$FB_MODE" = 1 ] && { _fb_disengage stop; _fb_stop_gost; }
   _teardown_session >/dev/null 2>&1
-  rm -f "$RESTART_REQ" "$PLANNED_REQ" "$PID_FILE"
+  rm -f "$RESTART_REQ" "$PLANNED_REQ" "$PID_FILE" "$EGRESS_BAD"
   ev "SUP stop reason=${PAUSED_REASON:-requested} sessions=$SESSION_N"
   set_phase "${PAUSED_REASON:-stopped}"
   sup_log "已停止（${PAUSED_REASON:-requested}）"
@@ -2510,7 +2511,7 @@ cmd_start() { # $1=1 交互确认  $2=1 重启：确认和检查都通过后，�
   LAUNCH_LOG="$LAUNCH_DIR/$(date +%Y%m%d-%H%M%S)-start.log"; : > "$LAUNCH_LOG"; chmod 640 "$LAUNCH_LOG"
   run_profile_write
   install_units || return 1
-  rm -f "$PHASE_FILE" "$RESTART_REQ"
+  rm -f "$PHASE_FILE" "$RESTART_REQ" "$EGRESS_BAD"
   ev "MARK ocm start mode=${CFG[MODE]} account=${CFG[ACCOUNT]} channel=${CFG[DATA_CHANNEL]} port=${CFG[SOCKS_PORT]} by=${SUDO_USER:-$(id -un)}"
 
   # 默认全局模式：保底回滚（路由出错导致 SSH 失联时，3 分钟后自动 stop）
@@ -2608,7 +2609,7 @@ cmd_stop() {
   if is_vpn_running || [ -f "$STATE_FILE" ] || [ -f "$GOST_PID_FILE" ] || [ -f "$SOCAT_PID_FILE" ] || [ -f "$HOSTNET_SAVED" ] || [ -e "/run/netns/$NETNS_NAME" ]; then
     _teardown_session
   fi
-  rm -f "$RESTART_REQ"
+  rm -f "$RESTART_REQ" "$EGRESS_BAD"
   # 放在停完之后，并确认真的停了：没停掉时保底任务要留着
   svc_active || is_vpn_running || failsafe_cancel || true
   log "VPN 已停止。"
@@ -3077,6 +3078,12 @@ outage_step() {
   outage_save
   return $due
 }
+# 只是出不了公网（没有夹带别的原因）、且断线保护是回落代理时，请 supervisor 走回落代理。$1=原因。附加探测地址不通不算：那通常是单个网站的问题
+egress_bad_note() {
+  [[ "$1" =~ ^no-egress\(public:[^,]*\)$ ]] && [ "${ST_MODE:-}" = netns ] && grep -qx 'KILL_SWITCH=proxy' "$STATE_FILE" 2>/dev/null || return 0
+  egress_bad_write "$1"
+}
+egress_bad_write() { ( umask 077; printf '%s %s\n' "$(now_s)" "$1" > "$EGRESS_BAD.tmp" ) 2>/dev/null && mv -f "$EGRESS_BAD.tmp" "$EGRESS_BAD"; }
 outage_kicked() { OUT_LEVEL=$((OUT_LEVEL+1)); OUT_KICK=$1; outage_save; }
 # 状态页用：能登录但出不了公网时的一句话；不是这种情况返回 1。$1=括号前插入的内容（窄屏换行用，可省略）
 # 只在 VPN 在线、观察服务在运行时才说：重连途中并没有登录着；观察服务停了，留下的故障记录就过时了
@@ -3199,6 +3206,7 @@ _watch_loop() {
       if [ $due = 1 ]; then outage_kicked "$now"; req=pace; want="degraded-$((now - OUT_START))s:${REASON} n=$OUT_LEVEL next=$(fmt_dur $(( $(outage_due) - now )))"
       elif [ "$status" = FALLBACK ] && [ $((now - since)) -ge 20 ] && [ $((now - LAST_KICK)) -ge 120 ]; then LAST_KICK=$now; req=fallback; want="fallback:${REASON}"; fi
       if [ -n "$want" ]; then
+        [ "$req" != pace ] || egress_bad_note "$REASON"
         printf '%s %s\n' "$req" "$want" > "$RESTART_REQ"; kill -TERM "$S_OCPID" 2>/dev/null
         ev "WATCH restart-request reason=$want pid=$S_OCPID"
       fi
