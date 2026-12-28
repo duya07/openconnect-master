@@ -30,6 +30,7 @@ SHORTCUT_PATH="/usr/local/bin/ocm"
 # 依赖标记：只记录"由本脚本安装"的依赖（卸载时据此区分默认删/默认留）
 DEPS_STATE_DIR="/var/lib/oc-master"
 DEPS_MARK_FILE="${DEPS_STATE_DIR}/installed-deps"
+HOSTNET_SAVED="${DEPS_STATE_DIR}/host-net.saved" # 整机模式改路由前的默认路由与 DNS（600）；恢复成功后删除
 
 # --- v8: 设置 / 运行时 / 日志 ---
 CONF_DIR="/etc/oc-master"
@@ -1408,12 +1409,42 @@ _fwd_teardown_iptables() {
   return 0
 }
 
+# 整机模式：openconnect 被强杀（如内存不足）时来不及运行 vpnc-script 的还原步骤，整机会没有默认路由、DNS 还指向 VPN。
+# 所以每次连接前先存一份，退出后按存档恢复。文件格式：BOOT= 一行、ROUTE= 若干行、分隔行，之后是 resolv.conf 原文
+hostnet_save() {
+  [ ! -f "$HOSTNET_SAVED" ] || return 0
+  local r; r=$("$IP_CMD" -4 route show default 2>/dev/null | grep -vE ' dev (tun|ocmtun)' | sed -E 's/ (linkdown|dead)//g' || true)
+  [ -n "$r" ] || return 0
+  mkdir -p "$DEPS_STATE_DIR"
+  ( umask 077
+    { echo "BOOT=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"; sed 's/^/ROUTE=/' <<<"$r"; echo "--- resolv.conf"; cat /etc/resolv.conf 2>/dev/null; } > "$HOSTNET_SAVED.tmp" )
+  mv -f "$HOSTNET_SAVED.tmp" "$HOSTNET_SAVED"
+}
+# 可重复调用，没有需要恢复的就什么都不做。只补"现在缺的"：没有任何 IPv4 默认路由才补路由（重启过机器则不补）；
+# resolv.conf 仍是 VPN 写的那份才写回，用覆盖内容的方式，符号链接保持原样
+hostnet_recover() {
+  [ -f "$HOSTNET_SAVED" ] || return 0
+  if is_vpn_running; then return 0; fi
+  local l ok=1
+  if [ "$(sed -n '1s/^BOOT=//p' "$HOSTNET_SAVED")" = "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" ] && ! "$IP_CMD" -4 route show default 2>/dev/null | _gq .; then
+    while IFS= read -r l; do
+      # shellcheck disable=SC2086
+      if "$IP_CMD" route add $l 2>/dev/null; then ev "NET restored default route: $l"; else ok=0; ev "NET restore-failed route: $l"; fi
+    done < <(sed -n '/^--- /q; s/^ROUTE=//p' "$HOSTNET_SAVED")
+  fi
+  if grep -q VPNC_GENERATED /etc/resolv.conf 2>/dev/null; then
+    if sed '1,/^--- resolv.conf$/d' "$HOSTNET_SAVED" 2>/dev/null > /etc/resolv.conf; then ev "NET restored resolv.conf"; else ok=0; ev "NET restore-failed resolv.conf"; fi
+  fi
+  [ $ok = 0 ] || rm -f "$HOSTNET_SAVED"
+  return 0
+}
+
 # v7 的 stop_vpn 原样保留为底层清理函数（按 state 拆除各模式的进程、路由、netns）。
 _teardown_session() {
   # state 文件在时不能早退：失败的启动已写 state 并配好策略路由，早退会跳过
   # cleanup_ssh_protect_routes 和 rm —— 残留 ip rule 和 state（实测 iprule 4 行残留；
   # 装了守护任务还会每 5 分钟拿坏账户重连一次）。
-  if ! is_vpn_running && ! [ -f "$GOST_PID_FILE" ] && ! [ -f "$SOCAT_PID_FILE" ] && ! [ -f "$STATE_FILE" ] && ! [ -f "$SYSCTL_STATE_FILE" ]; then log_info "VPN 未运行"; return; fi
+  if ! is_vpn_running && ! [ -f "$GOST_PID_FILE" ] && ! [ -f "$SOCAT_PID_FILE" ] && ! [ -f "$STATE_FILE" ] && ! [ -f "$SYSCTL_STATE_FILE" ] && ! [ -f "$HOSTNET_SAVED" ]; then log_info "VPN 未运行"; return; fi
   log_info "正在停止VPN并清理环境...";
   # || true：这一行尤其危险——赋值是 `[ -f ] && ...` 的最后一条命令，失败会直接终止
   # 整个 stop_vpn：进程没杀、临时文件没删、保底任务也没撤（实测 rc=1 且什么都没清）。
@@ -1456,6 +1487,7 @@ _teardown_session() {
         kill "$oc_pid" 2>/dev/null || true
         _wait_pid_gone "$oc_pid"
       fi
+      hostnet_recover   # 先有默认路由，再删 SSH 保护规则，中间不会断
       [ "$MODE" = "default" ] && cleanup_ssh_protect_routes
       ;;
     *)
@@ -1471,10 +1503,12 @@ _teardown_session() {
       [ -f "$FB_GOST_PID_FILE" ] && kill "$(cat "$FB_GOST_PID_FILE")" 2>/dev/null || true
       [ -f "$SOCAT_PID_FILE" ] && kill "$(cat "$SOCAT_PID_FILE")" 2>/dev/null || true
       [ -f "$SOCAT_PID_FILE_V6" ] && kill "$(cat "$SOCAT_PID_FILE_V6")" 2>/dev/null || true
+      hostnet_recover
       cleanup_ssh_protect_routes
       cleanup_netns
       ;;
   esac
+  hostnet_recover
   
   # SYSCTL_STATE_FILE 不在这里无条件删除：它是"把转发开关还原回去"的唯一依据，只由
   # cleanup_netns 在还原之后删。否则一旦出现"netns 会话被 kill -9 → 用户改用 default
@@ -1513,6 +1547,7 @@ TimeoutStopSec=45
 Restart=on-failure
 RestartSec=10
 RestartPreventExitStatus=3
+ExecStopPost=${SCRIPT_PATH} _recover_net
 
 [Install]
 WantedBy=multi-user.target
@@ -1870,10 +1905,7 @@ sup_reset_net() {
         ev "SUP net-reset netns resolv.conf"
       fi ;;
     default)
-      if [ -n "${ORIG_DEF4:-}" ] && ! "$IP_CMD" -4 route show default 2>/dev/null | _gq .; then
-        # shellcheck disable=SC2086
-        "$IP_CMD" route replace $ORIG_DEF4 2>/dev/null && ev "SUP net-reset host default route"
-      fi ;;
+      hostnet_recover ;;
   esac
   return 0
 }
@@ -1977,6 +2009,7 @@ _supervise() {
   if [ -f "$STATE_FILE" ] || is_vpn_running || [ -e "/run/netns/$NETNS_NAME" ]; then
     sup_log "发现上次会话的残留，先清理"; _teardown_session >/dev/null 2>&1
   fi
+  hostnet_recover
   GOST_PID=""; _FWD_DESC=""; _FWD_STATE=""   # 清理时 source 过旧 state，避免沿用旧值
   FB_MODE=0; FB_ACTIVE=0; FB_KEY=""; FB_GOST_PID=""; rm -f "$FB_STATE_FILE"
   if ! account_load "${CFG[ACCOUNT]}"; then set_phase failed:account; ev "SUP fail reason=account"; exit 3; fi
@@ -1992,7 +2025,6 @@ _supervise() {
       if [ "${CFG[KILL_SWITCH]}" = on ] || [ "${CFG[KILL_SWITCH]}" = proxy ]; then ks_apply || { set_phase failed:kill-switch; _teardown_session >/dev/null 2>&1; exit 3; }; fi
       [ "${CFG[KILL_SWITCH]}" = proxy ] && { FB_MODE=1; fb_prepare; } ;;
     default)
-      ORIG_DEF4=$("$IP_CMD" -4 route show default 2>/dev/null | grep -v ' dev tun\| dev ocmtun' | head -n1)
       setup_ssh_protect_routes >/dev/null || { set_phase failed:routes; ev "SUP fail reason=ssh-protect-routes"; _teardown_session >/dev/null 2>&1; exit 3; }
       sup_log "SSH 保护路由已配置" ;;
     ocproxy) : ;;
@@ -2009,6 +2041,7 @@ _supervise() {
     if [ "$EVER_UP" = 1 ]; then set_phase reconnecting; else set_phase connecting; fi
     [ "${kind:-}" = planned ] || attempts+=("$(now_s)")
     [ "$SESSION_N" -gt 0 ] && { sup_reset_net; gw_refresh; }
+    [ "${CFG[MODE]}" = default ] && hostnet_save
     sup_launch_oc
     sup_log "启动 openconnect（第 $SESSION_N 次，pid $OC_PID）"
     up=0; t0=$(now_s); PLANNED_SENT=0; rm -f "$PLANNED_REQ"
@@ -2029,6 +2062,7 @@ _supervise() {
     [ "$SUP_STOP" = 1 ] && break
     set_phase reconnecting   # 立刻反映掉线，不要在判断原因的这几秒里仍显示 up
     rm -f "$PID_FILE"
+    hostnet_recover          # 整机模式：openconnect 一退出就把网络恢复，不等下次重连
     [ "$FB_MODE" = 1 ] && { FB_NEXT=0; fb_tick; }   # 立刻回落，不等判断原因与退避
     sleep 1   # 让日志管道把 openconnect 最后几行写完，再判断退出原因
     age=$(( $(now_s) - OC_START )); kind=$(sup_classify "$rc" "$up")
@@ -2239,7 +2273,7 @@ cmd_stop() {
     systemctl stop "$SVC_MAIN" 2>/dev/null || true
   fi
   # 兜底：旧版（非托管）启动的会话或异常残留
-  if is_vpn_running || [ -f "$STATE_FILE" ] || [ -f "$GOST_PID_FILE" ] || [ -f "$SOCAT_PID_FILE" ] || [ -e "/run/netns/$NETNS_NAME" ]; then
+  if is_vpn_running || [ -f "$STATE_FILE" ] || [ -f "$GOST_PID_FILE" ] || [ -f "$SOCAT_PID_FILE" ] || [ -f "$HOSTNET_SAVED" ] || [ -e "/run/netns/$NETNS_NAME" ]; then
     _teardown_session
   fi
   rm -f "$RESTART_REQ"
@@ -3391,6 +3425,7 @@ main_entry() {
     uninstall-service) check_root; uninstall_units; log "已移除 systemd 单元（设置与日志保留）" ;;
     _supervise)    _supervise ;;
     _watch)        _watch ;;
+    _recover_net)  check_root; hostnet_recover ;;   # systemd 的 ExecStopPost：只做恢复，无输出
     _internal_*)   echo "[$VR_TAG] 旧版 cron 守护已由 systemd 自动重连取代；请在菜单 7 清除该定时任务。" >&2; exit 0 ;;
     *)             log_err "未知命令：$1"; echo "用 ocm -h 查看用法" >&2; exit 2 ;;
   esac

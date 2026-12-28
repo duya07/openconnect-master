@@ -30,6 +30,7 @@ SHORTCUT_PATH="/usr/local/bin/ocm"
 # Dependency marker: records only dependencies "installed by this script" (uninstall uses it to choose remove-by-default vs keep-by-default)
 DEPS_STATE_DIR="/var/lib/oc-master"
 DEPS_MARK_FILE="${DEPS_STATE_DIR}/installed-deps"
+HOSTNET_SAVED="${DEPS_STATE_DIR}/host-net.saved" # default route and DNS as they were before Default mode changed them (600); deleted once restored
 
 # --- v8: settings / runtime / logs ---
 CONF_DIR="/etc/oc-master"
@@ -1408,12 +1409,42 @@ _fwd_teardown_iptables() {
   return 0
 }
 
+# Default mode: if openconnect is killed hard (e.g. out of memory) vpnc-script never runs its restore step, leaving the host without a default route and with the VPN's DNS.
+# So a copy is saved before each connection and restored afterwards. File format: one BOOT= line, some ROUTE= lines, a separator, then resolv.conf verbatim
+hostnet_save() {
+  [ ! -f "$HOSTNET_SAVED" ] || return 0
+  local r; r=$("$IP_CMD" -4 route show default 2>/dev/null | grep -vE ' dev (tun|ocmtun)' | sed -E 's/ (linkdown|dead)//g' || true)
+  [ -n "$r" ] || return 0
+  mkdir -p "$DEPS_STATE_DIR"
+  ( umask 077
+    { echo "BOOT=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"; sed 's/^/ROUTE=/' <<<"$r"; echo "--- resolv.conf"; cat /etc/resolv.conf 2>/dev/null; } > "$HOSTNET_SAVED.tmp" )
+  mv -f "$HOSTNET_SAVED.tmp" "$HOSTNET_SAVED"
+}
+# Safe to call repeatedly; does nothing if there is nothing to restore. Only fills in what is missing: the route only if there is no IPv4 default route at all (never after a reboot);
+# resolv.conf only if it is still the one written by the VPN. The content is overwritten in place, so a symlink stays a symlink
+hostnet_recover() {
+  [ -f "$HOSTNET_SAVED" ] || return 0
+  if is_vpn_running; then return 0; fi
+  local l ok=1
+  if [ "$(sed -n '1s/^BOOT=//p' "$HOSTNET_SAVED")" = "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" ] && ! "$IP_CMD" -4 route show default 2>/dev/null | _gq .; then
+    while IFS= read -r l; do
+      # shellcheck disable=SC2086
+      if "$IP_CMD" route add $l 2>/dev/null; then ev "NET restored default route: $l"; else ok=0; ev "NET restore-failed route: $l"; fi
+    done < <(sed -n '/^--- /q; s/^ROUTE=//p' "$HOSTNET_SAVED")
+  fi
+  if grep -q VPNC_GENERATED /etc/resolv.conf 2>/dev/null; then
+    if sed '1,/^--- resolv.conf$/d' "$HOSTNET_SAVED" 2>/dev/null > /etc/resolv.conf; then ev "NET restored resolv.conf"; else ok=0; ev "NET restore-failed resolv.conf"; fi
+  fi
+  [ $ok = 0 ] || rm -f "$HOSTNET_SAVED"
+  return 0
+}
+
 # v7's stop_vpn is kept verbatim as the low-level cleanup function (tears down each mode's processes, routes, netns per state).
 _teardown_session() {
   # Must not return early when the state file exists: a failed start has already written state and set up policy routes; returning early would skip
   # cleanup_ssh_protect_routes and rm - leaving ip rules and state behind (measured 4 leftover ip rule lines;
   # with the guard job installed it would also reconnect with the bad account every 5 minutes).
-  if ! is_vpn_running && ! [ -f "$GOST_PID_FILE" ] && ! [ -f "$SOCAT_PID_FILE" ] && ! [ -f "$STATE_FILE" ] && ! [ -f "$SYSCTL_STATE_FILE" ]; then log_info "VPN is not running"; return; fi
+  if ! is_vpn_running && ! [ -f "$GOST_PID_FILE" ] && ! [ -f "$SOCAT_PID_FILE" ] && ! [ -f "$STATE_FILE" ] && ! [ -f "$SYSCTL_STATE_FILE" ] && ! [ -f "$HOSTNET_SAVED" ]; then log_info "VPN is not running"; return; fi
   log_info "Stopping VPN and cleaning up the environment...";
   # || true: this line is especially dangerous - the assignment is the last command of `[ -f ] && ...`, and a failure would terminate
   # the whole stop_vpn: processes not killed, temp files not removed, fallback job not cancelled (measured rc=1 and nothing cleaned).
@@ -1456,6 +1487,7 @@ _teardown_session() {
         kill "$oc_pid" 2>/dev/null || true
         _wait_pid_gone "$oc_pid"
       fi
+      hostnet_recover   # default route first, then the SSH protection rules, so the connection never drops in between
       [ "$MODE" = "default" ] && cleanup_ssh_protect_routes
       ;;
     *)
@@ -1471,10 +1503,12 @@ _teardown_session() {
       [ -f "$FB_GOST_PID_FILE" ] && kill "$(cat "$FB_GOST_PID_FILE")" 2>/dev/null || true
       [ -f "$SOCAT_PID_FILE" ] && kill "$(cat "$SOCAT_PID_FILE")" 2>/dev/null || true
       [ -f "$SOCAT_PID_FILE_V6" ] && kill "$(cat "$SOCAT_PID_FILE_V6")" 2>/dev/null || true
+      hostnet_recover
       cleanup_ssh_protect_routes
       cleanup_netns
       ;;
   esac
+  hostnet_recover
   
   # SYSCTL_STATE_FILE is not removed unconditionally here: it is the only basis for "restoring the forwarding switches", and is only
   # removed by cleanup_netns after restoring. Otherwise, with a cross-mode sequence like "netns session kill -9'd -> user switches to default
@@ -1513,6 +1547,7 @@ TimeoutStopSec=45
 Restart=on-failure
 RestartSec=10
 RestartPreventExitStatus=3
+ExecStopPost=${SCRIPT_PATH} _recover_net
 
 [Install]
 WantedBy=multi-user.target
@@ -1870,10 +1905,7 @@ sup_reset_net() {
         ev "SUP net-reset netns resolv.conf"
       fi ;;
     default)
-      if [ -n "${ORIG_DEF4:-}" ] && ! "$IP_CMD" -4 route show default 2>/dev/null | _gq .; then
-        # shellcheck disable=SC2086
-        "$IP_CMD" route replace $ORIG_DEF4 2>/dev/null && ev "SUP net-reset host default route"
-      fi ;;
+      hostnet_recover ;;
   esac
   return 0
 }
@@ -1977,6 +2009,7 @@ _supervise() {
   if [ -f "$STATE_FILE" ] || is_vpn_running || [ -e "/run/netns/$NETNS_NAME" ]; then
     sup_log "Found leftovers from the previous session, cleaning up first"; _teardown_session >/dev/null 2>&1
   fi
+  hostnet_recover
   GOST_PID=""; _FWD_DESC=""; _FWD_STATE=""   # cleanup sourced the old state; avoid reusing old values
   FB_MODE=0; FB_ACTIVE=0; FB_KEY=""; FB_GOST_PID=""; rm -f "$FB_STATE_FILE"
   if ! account_load "${CFG[ACCOUNT]}"; then set_phase failed:account; ev "SUP fail reason=account"; exit 3; fi
@@ -1992,7 +2025,6 @@ _supervise() {
       if [ "${CFG[KILL_SWITCH]}" = on ] || [ "${CFG[KILL_SWITCH]}" = proxy ]; then ks_apply || { set_phase failed:kill-switch; _teardown_session >/dev/null 2>&1; exit 3; }; fi
       [ "${CFG[KILL_SWITCH]}" = proxy ] && { FB_MODE=1; fb_prepare; } ;;
     default)
-      ORIG_DEF4=$("$IP_CMD" -4 route show default 2>/dev/null | grep -v ' dev tun\| dev ocmtun' | head -n1)
       setup_ssh_protect_routes >/dev/null || { set_phase failed:routes; ev "SUP fail reason=ssh-protect-routes"; _teardown_session >/dev/null 2>&1; exit 3; }
       sup_log "SSH protection routes configured" ;;
     ocproxy) : ;;
@@ -2009,6 +2041,7 @@ _supervise() {
     if [ "$EVER_UP" = 1 ]; then set_phase reconnecting; else set_phase connecting; fi
     [ "${kind:-}" = planned ] || attempts+=("$(now_s)")
     [ "$SESSION_N" -gt 0 ] && { sup_reset_net; gw_refresh; }
+    [ "${CFG[MODE]}" = default ] && hostnet_save
     sup_launch_oc
     sup_log "Starting openconnect (attempt #$SESSION_N, pid $OC_PID)"
     up=0; t0=$(now_s); PLANNED_SENT=0; rm -f "$PLANNED_REQ"
@@ -2029,6 +2062,7 @@ _supervise() {
     [ "$SUP_STOP" = 1 ] && break
     set_phase reconnecting   # reflect the disconnect immediately; do not keep showing up during the seconds spent classifying the cause
     rm -f "$PID_FILE"
+    hostnet_recover          # Default mode: restore the network as soon as openconnect exits, without waiting for the next reconnect
     [ "$FB_MODE" = 1 ] && { FB_NEXT=0; fb_tick; }   # fall back immediately, without waiting for exit classification and backoff
     sleep 1   # let the log pipe finish writing openconnect's last lines before classifying the exit reason
     age=$(( $(now_s) - OC_START )); kind=$(sup_classify "$rc" "$up")
@@ -2239,7 +2273,7 @@ cmd_stop() {
     systemctl stop "$SVC_MAIN" 2>/dev/null || true
   fi
   # Fallback: sessions started by old (unmanaged) versions or abnormal leftovers
-  if is_vpn_running || [ -f "$STATE_FILE" ] || [ -f "$GOST_PID_FILE" ] || [ -f "$SOCAT_PID_FILE" ] || [ -e "/run/netns/$NETNS_NAME" ]; then
+  if is_vpn_running || [ -f "$STATE_FILE" ] || [ -f "$GOST_PID_FILE" ] || [ -f "$SOCAT_PID_FILE" ] || [ -f "$HOSTNET_SAVED" ] || [ -e "/run/netns/$NETNS_NAME" ]; then
     _teardown_session
   fi
   rm -f "$RESTART_REQ"
@@ -3391,6 +3425,7 @@ main_entry() {
     uninstall-service) check_root; uninstall_units; log "systemd units removed (settings and logs kept)" ;;
     _supervise)    _supervise ;;
     _watch)        _watch ;;
+    _recover_net)  check_root; hostnet_recover ;;   # systemd ExecStopPost: restore only, no output
     _internal_*)   echo "[$VR_TAG] The legacy cron guard has been replaced by systemd auto reconnect; remove that scheduled task in menu 7." >&2; exit 0 ;;
     *)             log_err "Unknown command: $1"; echo "Run ocm -h for usage" >&2; exit 2 ;;
   esac

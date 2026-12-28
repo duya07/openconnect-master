@@ -406,6 +406,7 @@ ip netns exec ocm_vpn_space ss -lntp            # gost listens inside the netns
 - 🔧 **Fixed**: if the network was not ready at boot (no default route, or the gateway name did not resolve yet) the service gave up, so connecting at boot did not work. It now retries after 5 / 10 / 20 / 30 / 60 seconds and then every 60 seconds, logs what it is waiting for, and `ocm stop` interrupts it at any time
 - 🔧 **Fixed**: an expired session (for example after a gateway restart) was treated as a wrong password and stopped the service for good after 3 times. It is now recognised as `session-expired` and reconnected; a wrong password on the first start still stops at once
 - 🔧 **Fixed**: the reconnect delay only ever grew across sessions, so after a while every drop meant waiting up to 15 minutes. It now starts over once a session has been stable for 300 seconds
+- 🔧 **Fixed**: in Default mode, if openconnect was killed hard (for example out of memory) the host was left without a default route and with the VPN's DNS, and stopping did not repair it. A copy is now saved before connecting and restored when openconnect exits, on stop, on the next start and when the service dies; old routes are not restored after a reboot
 
 ### v8.2.0 (2026-11-13)
 
