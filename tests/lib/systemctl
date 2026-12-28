@@ -1,0 +1,34 @@
+#!/bin/bash
+# systemctl 替身（只装进测试容器）：容器里没有 systemd，这里只实现 ocm 用到的动作。
+# 与真 systemd 的差别：不做 Restart=、StartLimit、KillMode、开机启动。需要这些的行为不能靠它验证。
+S=/run/ocmtest-svc; mkdir -p "$S"
+now=0; args=()
+for a in "$@"; do case "$a" in --now) now=1 ;; --quiet|-q) exec >/dev/null ;; -*) ;; *) args+=("$a") ;; esac; done
+act="${args[0]:-}"; u="${args[1]:-}"
+alive() { local p; p=$(cat "$S/$1.pid" 2>/dev/null) && [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
+do_start() {
+  alive "$1" && return 0
+  local exe; exe=$(sed -n 's/^ExecStart=//p' "/etc/systemd/system/$1" 2>/dev/null)
+  [ -n "$exe" ] || { echo "Unit $1 not found." >&2; return 5; }
+  rm -f "$S/$1.rc" "$S/$1.pid"
+  # shellcheck disable=SC2086
+  ( setsid $exe >> "$S/$1.log" 2>&1 < /dev/null & p=$!; echo "$p" > "$S/$1.pid"; wait "$p"; echo "$?" > "$S/$1.rc" ) > /dev/null 2>&1 < /dev/null &
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$S/$1.pid" ] && return 0; sleep 0.1; done
+  return 1
+}
+do_stop() {
+  alive "$1" || return 0
+  local p; p=$(cat "$S/$1.pid"); kill -TERM "$p" 2>/dev/null
+  for _ in $(seq 90); do alive "$1" || return 0; sleep 0.5; done
+  kill -KILL "$p" 2>/dev/null
+}
+case "$act" in
+  start)      do_start "$u" ;;
+  stop)       do_stop "$u" ;;
+  restart)    do_stop "$u"; do_start "$u" ;;
+  enable)     : > "$S/$u.enabled"; [ $now = 0 ] || do_start "$u" ;;
+  disable)    rm -f "$S/$u.enabled"; [ $now = 0 ] || do_stop "$u" ;;
+  is-enabled) [ -e "$S/$u.enabled" ] && echo enabled || { echo disabled; exit 1; } ;;
+  is-active)  alive "$u" && echo active || { echo inactive; exit 3; } ;;
+  *)          exit 0 ;;
+esac
