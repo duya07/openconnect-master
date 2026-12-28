@@ -40,8 +40,8 @@ ui manage_accounts '2\n2\nx'; check_eq "VPN 运行时，正在用的账户删不
 is_zh && check_has "并说明原因" "VPN 正在运行，先停止再删除账户。" "$UI_OUT"
 three; ui manage_accounts '2\n3\nx'; check_eq "VPN 运行时，没在用的账户也删不掉" "A B C " "$(names)"
 
-printf 'A|u|p1|a.example.com|\r\nB|u|p2|b.example.com|g|nc\r\n' > "$ACC"; sum=$(sha256sum "$ACC")
-check_eq "CRLF 账户文件：主机名不带回车" a.example.com "$(lib 'account_load 1; printf %s "$VPN_HOST"')"
+printf 'A|u|p1|a.example.com|\r\nB|u|p2|b.example.com|g|nc\r\nC|u|p3|c.example.com\r\n' > "$ACC"; sum=$(sha256sum "$ACC")
+check_eq "CRLF 账户文件：主机名不带回车" c.example.com "$(lib 'account_load 3; printf %s "$VPN_HOST"')"
 check_eq "CRLF 账户文件：认证组不带回车" "" "$(lib 'account_load 1; printf %s "$VPN_GROUP"')"
 check_eq "CRLF 账户文件：协议列不带回车" nc "$(lib 'account_load 2; printf %s "$VPN_ACC_PROTO"')"
 check_eq "CRLF 账户文件：读取不改写原文件" "$sum" "$(sha256sum "$ACC")"
