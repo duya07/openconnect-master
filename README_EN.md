@@ -219,10 +219,10 @@ It checks the configuration, dependencies, network, gateway, port, forwarding an
 ❌ The VPN resolves names but cannot reach
    the internet: maybe campus-only access,
    or the account permissions changed.
-   → Internal network only? Set
-     [Egress check] to [Extra probe URL only]
-     and enter an internal site, or set it
-     to [Do not check].
+   → Internal network only?
+     Set [Egress check] to
+     [Extra probe URL only] with an internal
+     site, or to [Do not check].
 ✅ systemd: fine
 ✅ Dependencies: complete
 …

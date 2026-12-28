@@ -1094,8 +1094,8 @@ accounts_list() {
   def=$(settings_load; printf '%s' "${CFG[ACCOUNT]}")   # read in a subshell: values set for this start only stay untouched, and ★ always means the saved default
   while IFS='|' read -r name user _ host grp proto; do
     n=$((n+1)); m="  "; [ "$n" != "$def" ] || { m="★ "; star=1; }
-    printf '%s%d) %s  user:%s\n     host:%s%s%s\n' "$m" "$n" "$name" "$user" "$host" \
-      "${grp:+  group:$grp}" "${proto:+  protocol:$proto}"
+    printf '%s%d) %s  user:%s\n     host:%s\n' "$m" "$n" "$name" "$user" "$host"
+    [ -z "$grp$proto" ] || printf '   %s%s\n' "${grp:+  group:$grp}" "${proto:+  protocol:$proto}"
   done < <(_accounts_lines)
   [ $n -gt 0 ] || echo "  (no accounts)"
   [ $star = 0 ] || echo "★ = default account"
@@ -3822,7 +3822,7 @@ _doc_vpn() {
   local ph why kind d=0 at="" p1 p2 dns=0 tcp=0; local -a in=()
   ph=$(get_phase)
   if [ $DOC_RUN = 0 ]; then
-    if _doc_oc_alive; then _doc W "VPN: an openconnect not managed by ocm is running" "clean up with ocm stop, then ocm start"
+    if _doc_oc_alive; then _doc W "VPN: an openconnect not managed by ocm\vis running" "clean up with ocm stop, then ocm start"
     else _doc N "VPN: not running"; fi
     case "$ph" in
       failed:auth) _doc W "Last stop: username or password rejected" "check it in [Manage VPN Accounts],\vthen start" ;;
@@ -3855,7 +3855,7 @@ _doc_vpn() {
     if [ "$kind" = extra ]; then _doc O "VPN: connected, the extra URL works"; else _doc O "VPN: connected, internet works"; fi
     return 0
   fi
-  if [ "$kind" = extra ]; then _doc E "VPN: connected, but the extra URL fails" "check that the site itself works; change it\vin Settings → [Extra probe URL]"; return 0; fi
+  if [ "$kind" = extra ]; then _doc E "VPN: connected, but the extra URL fails" "check that the site itself works; to\vchange it: Settings → [Extra probe URL]"; return 0; fi
   if [ "$ST_MODE" = ocproxy ]; then _doc E "VPN: connected, but no internet" "$DOC_INTRA"; return 0; fi
   # Inside the tunnel, try a lookup and a direct connection separately to tell where it is stuck. dns only: the nss resolve module would bypass the namespace and ask the host
   [ "$ST_MODE" != netns ] || in=("$IP_CMD" netns exec "$NETNS_NAME")
@@ -3865,10 +3865,10 @@ _doc_vpn() {
   if wait $p2; then tcp=1; fi
   case "$dns$tcp" in
     10) _doc E "The VPN resolves names but cannot reach\vthe internet: maybe campus-only access,\vor the account permissions changed." "$DOC_INTRA" ;;
-    01) _doc E "The VPN has internet, but DNS lookups fail." "maybe the DNS servers from the VPN;\vtry ocm restart first" ;;
+    01) _doc E "The VPN has internet, but DNS lookups\vfail." "maybe the DNS servers from the VPN;\vtry ocm restart first" ;;
     00) _doc E "The VPN provides no internet access." "$DOC_INTRA" ;;
     *) if [ "$EG_CODE" = 000 ]; then _doc E "The VPN itself has internet, but access\vthrough the proxy fails." "try ocm restart"
-       else _doc E "The VPN reaches the internet, but the test\vpage returned $EG_CODE: maybe a web login\vis required first."; fi ;;
+       else _doc E "The VPN reaches the internet, but the\vtest page returned $EG_CODE: maybe a web\vlogin is required first."; fi ;;
   esac
 }
 _doc_systemd() {
@@ -3895,7 +3895,7 @@ _doc_deps() {
 _doc_perm() { # file label -> warns and returns 0 when the mode is not 600
   local m; m=$(stat -Lc %a "$1" 2>/dev/null) || return 1
   [ "$m" != 600 ] || return 1
-  _doc W "$2: file mode is $m, should be 600" "chmod 600 $1"
+  _doc W "$2: file mode $m, should be 600" "chmod 600 $1"
 }
 _doc_accounts() {
   local n=0 no=0 bad="" l d u p h pr
@@ -3932,7 +3932,7 @@ _doc_gateway() {
   if [[ "$h" =~ ^([^:]+):([0-9]{1,5})$ ]]; then h=${BASH_REMATCH[1]}; port=${BASH_REMATCH[2]}; fi
   [ -n "$h" ] || return 0
   if ! timeout 5 getent ahosts "$h" >/dev/null 2>&1; then _doc E "Gateway: cannot resolve $h" "check the host name and the local DNS"
-  elif ! _doc_tcp "$h" "$port" 5; then _doc E "Gateway: cannot connect to $h" "the gateway may be down, or the local\vnetwork is broken"
+  elif ! _doc_tcp "$h" "$port" 5; then _doc E "Gateway: cannot connect to\v$h" "the gateway may be down, or the local\vnetwork is broken"
   else _doc O "Gateway: $h is reachable"; fi
 }
 _doc_dns() {
@@ -3955,10 +3955,10 @@ _doc_listen() {
   want=$(listen_norm "$want" 2>/dev/null) || return 0   # a bad value was already reported under Settings
   IFS=',' read -r -a as <<<"$want"
   for a in "${as[@]}"; do
-    if ! _addr_here "$a"; then bad=1; _doc W "Listen address: $a is not on this\vhost yet; it is added once it appears."
+    if ! _addr_here "$a"; then bad=1; _doc W "Listen address: $a\vis not on this host yet; it is added\vonce it appears."
     elif [ $DOC_RUN = 1 ] && [ "$(get_phase)" = up ] && [[ ",$L_UP," != *",$a,"* ]]; then
       bad=1
-      if who=$(_doc_holder "$ST_PORT" "$a"); then _doc E "Listen address: port $ST_PORT on $a\vis taken by another program ($who)." "stop it; ocm listens again within 30 s"
+      if who=$(_doc_holder "$ST_PORT" "$a"); then _doc E "Listen address: port $ST_PORT on\v$a is taken by another\vprogram ($who)." "stop it; ocm listens again within 30 s"
       else _doc W "Listen address: $a\vis not listening yet" "added within 30 s, check again shortly"; fi
     fi
     [ -z "$user" ] || continue
@@ -4022,7 +4022,7 @@ cmd_doctor() (
   [ "$EUID" -eq 0 ] || { echo "The checkup needs root: sudo ocm doctor" >&2; exit 1; }
   local f1 f2 f3
   DOC_E=0; DOC_W=0; DOC_RUN=0
-  DOC_INTRA="Internal network only? Set\v[Egress check] to [Extra probe URL only]\vand enter an internal site, or set it\vto [Do not check]."
+  DOC_INTRA="Internal network only?\vSet [Egress check] to\v[Extra probe URL only] with an internal\vsite, or to [Do not check]."
   DOC_GOST="remove the old gost, the next start\vinstalls v3: $(command -v gost)"
   settings_load; read_state
   if svc_active; then DOC_RUN=1; fi

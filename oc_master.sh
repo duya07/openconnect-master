@@ -1094,8 +1094,8 @@ accounts_list() {
   def=$(settings_load; printf '%s' "${CFG[ACCOUNT]}")   # 在子 shell 里读：不冲掉「只改本次」的值，★ 只表示已保存的默认账户
   while IFS='|' read -r name user _ host grp proto; do
     n=$((n+1)); m="  "; [ "$n" != "$def" ] || { m="★ "; star=1; }
-    printf '%s%d) %s  用户:%s\n     主机:%s%s%s\n' "$m" "$n" "$name" "$user" "$host" \
-      "${grp:+  认证组:$grp}" "${proto:+  协议:$proto}"
+    printf '%s%d) %s  用户:%s\n     主机:%s\n' "$m" "$n" "$name" "$user" "$host"
+    [ -z "$grp$proto" ] || printf '   %s%s\n' "${grp:+  认证组:$grp}" "${proto:+  协议:$proto}"
   done < <(_accounts_lines)
   [ $n -gt 0 ] || echo "  （无账户）"
   [ $star = 0 ] || echo "★ 是默认账户"
@@ -3865,7 +3865,7 @@ _doc_vpn() {
   if wait $p2; then tcp=1; fi
   case "$dns$tcp" in
     10) _doc E "VPN 能解析域名，但连不上公网：\v可能只允许访问校内，或账号权限变了。" "$DOC_INTRA" ;;
-    01) _doc E "VPN 能上网，但域名解析失败。" "可能是 VPN 下发的 DNS 有问题；先重启试试：\vocm restart" ;;
+    01) _doc E "VPN 能上网，但域名解析失败。" "可能是 VPN 下发的 DNS 有问题；\v先重启试试：ocm restart" ;;
     00) _doc E "VPN 没有给公网出口。" "$DOC_INTRA" ;;
     *) if [ "$EG_CODE" = 000 ]; then _doc E "VPN 本身能上网，但经代理访问失败。" "重启试试：ocm restart"
        else _doc E "VPN 能连公网，但测试网页返回 $EG_CODE：\v可能要先在网页上登录认证。"; fi ;;
@@ -3955,7 +3955,7 @@ _doc_listen() {
   want=$(listen_norm "$want" 2>/dev/null) || return 0   # 不合法的值已经在「设置」那一项报过
   IFS=',' read -r -a as <<<"$want"
   for a in "${as[@]}"; do
-    if ! _addr_here "$a"; then bad=1; _doc W "监听地址：$a 还没出现在本机，\v出现后自动补上。"
+    if ! _addr_here "$a"; then bad=1; _doc W "监听地址：$a\v还没出现在本机，出现后自动补上。"
     elif [ $DOC_RUN = 1 ] && [ "$(get_phase)" = up ] && [[ ",$L_UP," != *",$a,"* ]]; then
       bad=1
       if who=$(_doc_holder "$ST_PORT" "$a"); then _doc E "监听地址：$a 的端口 $ST_PORT\v被别的程序占用（$who）。" "关掉它，30 秒内会自动补上"

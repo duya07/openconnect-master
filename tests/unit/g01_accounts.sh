@@ -63,6 +63,10 @@ L=$(lib accounts_list)
 check_eq "列表：只有默认账户有 ★" "★ 2) B" "$(grep '^★ [0-9]' <<<"$L" | cut -c1-8 | sed 's/ *$//')"
 check_eq "列表：其余行首两个空格" 2 "$(grep -c '^  [13]) ' <<<"$L")"
 check_has "列表：说明 ★" "$T_STAR" "$L"
+accounts 'Campus VPN|user0001|p|vpn-gateway.example.com|staff-group|fortinet' 'B|u|p|b.example.com|'; L2=$(lib accounts_list)
+check_eq "列表：主机、认证组、协议都填了，44 列也放得下" "" "$(python3 -c 'import sys,unicodedata as u
+print("\n".join(l for l in sys.stdin.read().split("\n") if sum(2 if u.east_asian_width(c) in "WF" else 1 for c in l)>44))' <<<"$L2")"
+check "列表：认证组和协议都在" grep -q 'staff-group.*fortinet' <<<"$L2"; check_eq "列表：没填的不多出一行" 6 "$(wc -l <<<"$L2")"; three; ui manage_accounts '3\n2\nx0\n'
 check_has "列表：只改本次的值不影响 ★" "★ 2) B" "$(lib 'settings_load; CFG[ACCOUNT]=3; accounts_list; [ "${CFG[ACCOUNT]}" = 3 ] || echo CHANGED')"
 three; ui manage_accounts '3\n9\nx0\n'; check_eq "序号不存在：默认不变" 1 "$(default_no)"
 three; ui manage_accounts '3\n\n0\n'; check_eq "直接回车：默认不变" 1 "$(default_no)"
