@@ -132,6 +132,18 @@ ssh -N -L 8585:127.0.0.1:8585 root@你的VPS
 # 然后把浏览器 / 应用的代理设为 SOCKS5 127.0.0.1:8585
 ```
 
+<a id="listen-addresses"></a>
+想让组网（Tailscale、WireGuard 等）里的其它机器直接用这个代理，又不想对公网开放，就填多个监听地址：
+
+```bash
+ocm config set LISTEN 127.0.0.1,100.64.0.5   # 本机 + 组网地址，逗号分隔
+ocm restart
+```
+
+- 只有填了的地址能连上。`0.0.0.0` 已包含全部网卡，只能单独用。
+- 地址暂时不在本机也没关系（例如开机时组网软件比 VPN 晚启动）：VPN 照常连接，地址出现后约 30 秒内自动补上，`ocm status` 会列出还没监听的地址。
+- 填了公网地址又没设密码时，启动会提醒。
+
 ### ⚙️ 设置项一览
 
 设置保存在 `/etc/oc-master/settings.conf`（`600`）。菜单 `5) 设置` 里每一项都有详细说明；也可用 `ocm config list -v` 查看。
@@ -145,7 +157,7 @@ ssh -N -L 8585:127.0.0.1:8585 root@你的VPS
 | 连接 | 隧道 MTU `MTU` | `auto` / 1400 / 1300 / … | 大文件或个别站点卡住时调小 |
 | 连接 | 附加参数 `OC_EXTRA` | 自由文本 | 原样追加给 openconnect，例如 `--useragent=…`。带密钥的参数（如 `--token-secret`）会出现在进程参数里，请写进 600 权限的文件（每行一个，不带开头的 `--`，如 `token-secret=base32:密钥`），再填 `--config=文件路径` |
 | 代理 | SOCKS5 端口 `SOCKS_PORT` | 数字 | netns / ocproxy 模式 |
-| 代理 | 监听范围 `LISTEN` | `127.0.0.1` / `0.0.0.0` | 对外开放时务必设置认证 |
+| 代理 | 监听范围 `LISTEN` | `127.0.0.1` / `0.0.0.0` / 多个 IPv4 用逗号分隔 | 仅 netns 模式。对外开放时务必设置认证。填多个时只在这些本机地址上监听，见[多个监听地址](#listen-addresses) |
 | 代理 | SOCKS5 认证 `SOCKS_USER`/`SOCKS_PASS` | — | 仅 netns 模式。密码建议在菜单「设置」里填，用 `ocm config set` 写在命令行会留在 shell 历史里 |
 | 代理 | 端口转发方式 `FORWARDER` | `socat` / `iptables` | socat 有 IPv4+IPv6 入口；iptables 仅 IPv4 入口 |
 | 安全 | 断线保护 `KILL_SWITCH` | `off` / `on` / `proxy` | `on`：VPN 不通时代理直接失败，绝不改走 VPS 出口；`proxy`：改走[回落代理](#fallback-proxy)，都不通则同 `on`（仅 netns） |
@@ -171,7 +183,7 @@ ssh -N -L 8585:127.0.0.1:8585 root@你的VPS
 ocm                      打开交互菜单
 ocm start [选项]         按保存的设置启动；选项只影响本次，加 --save 保存为默认
     -a/--account N|名称  -m/--mode netns|default|ocproxy  -p/--proto nc|pulse|anyconnect|…
-    -P/--port N  --listen 127.0.0.1|0.0.0.0  --tls-only|--dtls  --fwd socat|iptables
+    -P/--port N  --listen 127.0.0.1|0.0.0.0|IP,IP  --tls-only|--dtls  --fwd socat|iptables
     --kill-switch on|off|proxy  --fallback 名称|auto  --dns fast|system  --mtu N|auto  --oc-args "…"  --save  -i
 ocm stop | restart [选项] | status [-v]
 ocm log report [天数] | log tail | log snapshot [标签] | log mark <文字>

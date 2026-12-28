@@ -752,7 +752,7 @@ SET_REGISTRY=(
   "MTU|text|auto|auto:自动,1400:1400,1300:1300,1200:1200|隧道 MTU|连接"
   "OC_EXTRA|text|||openconnect 附加参数|连接"
   "SOCKS_PORT|int|1080|1080:1080,8585:8585|SOCKS5 端口|代理"
-  "LISTEN|choice|127.0.0.1|127.0.0.1:仅本机（经 SSH 隧道访问）,0.0.0.0:全部网卡（对外开放）|监听范围|代理"
+  "LISTEN|listen|127.0.0.1|127.0.0.1:仅本机（经 SSH 隧道访问）,0.0.0.0:全部网卡（对外开放）|监听范围|代理"
   "SOCKS_AUTH|auth|||SOCKS5 认证|代理"
   "FORWARDER|choice|socat|socat:socat 进程转发（IPv4+IPv6 入口）,iptables:iptables 双 NAT（仅 IPv4 入口）|端口转发方式|代理"
   "KILL_SWITCH|choice|off|off:关（掉线期间代理改走 VPS 出口）,on:开（掉线期间代理直接失败）,proxy:回落代理（掉线期间改走指定代理，都不通则失败）|断线保护|安全"
@@ -810,6 +810,8 @@ tls ：所有流量都走 TLS/TCP 隧道（--no-dtls）。稍多一点开销，�
     SOCKS_PORT) echo "SOCKS5 代理监听端口（netns / ocproxy 模式）。必须未被占用。";;
     LISTEN) echo "127.0.0.1：只有本机能连；从自己电脑使用时走 SSH 隧道：ssh -L 端口:127.0.0.1:端口 你的VPS。
 0.0.0.0  ：任何人都能连到这个端口——务必同时开启 SOCKS5 认证，并用防火墙限制来源。
+自己填   ：只监听填的本机地址，多个用逗号分隔，例如 127.0.0.1,10.0.0.5（组网地址）。
+           地址暂时不在本机也能启动 VPN，出现后自动补上。
 （ocproxy 模式始终只监听本机。）";;
     SOCKS_AUTH) echo "为 SOCKS5 设置用户名/密码（仅 netns 模式）。对外开放监听时强烈建议开启。
 用户名不能含 @ : / 引号 反斜杠 空白；密码不能含 / 引号 反斜杠 空白（会破坏 URL 解析）。";;
@@ -899,10 +901,52 @@ _dur_to_s() {
   echo $(( 10#${BASH_REMATCH[2]:-0} * 3600 + 10#${BASH_REMATCH[4]:-0} * 60 ))
 }
 
+# 监听地址：逗号分隔的 IPv4，打印去空格、去重后的写法；不合法时说明原因并返回 1
+listen_norm() {
+  local a out="," re='^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$'; local -a as=()
+  IFS=',' read -r -d '' -a as <<<"$1" || true
+  for a in "${as[@]}"; do
+    a=${a#"${a%%[![:space:]]*}"}; a=${a%"${a##*[![:space:]]}"}
+    [ -n "$a" ] || continue
+    if ! [[ "$a" =~ $re ]] || [ "${BASH_REMATCH[1]}" -gt 223 ] || [ "${BASH_REMATCH[2]}" -gt 255 ] || [ "${BASH_REMATCH[3]}" -gt 255 ] || [ "${BASH_REMATCH[4]}" -gt 255 ] \
+      || { [ "${BASH_REMATCH[1]}" = 0 ] && [ "$a" != 0.0.0.0 ]; }; then log_err "监听地址不对：$a（要填本机的 IPv4，多个用逗号分隔）"; return 1; fi
+    case "$out" in *",$a,"*) ;; *) out="$out$a," ;; esac
+  done
+  case "$out" in
+    ,) log_err "监听地址不能为空"; return 1 ;;
+    *,0.0.0.0,*) [ "$out" = ,0.0.0.0, ] || { log_err "0.0.0.0 已包含全部网卡，不能和别的地址一起填"; return 1; } ;;
+  esac
+  out=${out#,}; printf '%s\n' "${out%,}"
+}
+# 公网地址：不属于内网、组网（100.64/10）、本机回环和链路本地网段
+_ip_public() { ! [[ "$1" =~ ^(10|127|192\.168|169\.254|172\.(1[6-9]|2[0-9]|3[01])|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7]))\. ]]; }
+
+# 状态文件里的监听情况：L_ADDR＝设置的全部地址，L_UP＝已经监听上的，L_MISS＝还没监听上的。没有 LISTEN_UP 的旧状态文件当作全都监听上了
+L_ADDR=127.0.0.1; L_UP=127.0.0.1; L_MISS=""
+state_listen() {
+  local a; local -a as=(); L_MISS=""
+  L_ADDR=$(sed -n 's/^LISTEN_ADDR=//p' "$STATE_FILE" 2>/dev/null || true); L_ADDR=${L_ADDR:-127.0.0.1}; L_UP=$L_ADDR
+  if grep -q '^LISTEN_UP=' "$STATE_FILE" 2>/dev/null; then L_UP=$(sed -n 's/^LISTEN_UP=//p' "$STATE_FILE"); fi
+  IFS=',' read -r -a as <<<"$L_ADDR"
+  for a in "${as[@]}"; do case ",$L_UP," in *",$a,"*) ;; *) L_MISS="${L_MISS:+$L_MISS, }$a" ;; esac; done
+}
+# 自测代理时连哪个地址：$1=L_UP。一个都没监听上时直接连 netns 里的 gost
+probe_addr() {
+  case ",$1," in *,127.0.0.1,*|*,0.0.0.0,*) echo 127.0.0.1 ;; ,,) echo "$VETH_NS_IP" ;; *) echo "${1%%,*}" ;; esac
+}
+fmt_listen() { local s=":$2, "; printf '%s:%s' "${1//,/$s}" "$2"; }   # "a,b" 8585 → a:8585, b:8585
+# 还有地址没监听上时说一句；$1=两句之间的分隔（窄屏换行用）
+listen_note() {
+  [ -n "$L_MISS" ] || return 0
+  if [ -n "$L_UP" ]; then echo "还没监听：${L_MISS}，${1:-}出现后自动补上。"
+  else echo "监听地址都还没出现：${L_MISS}。${1:-}代理暂时不能用，地址出现后自动补上。"; fi
+}
+
 # 校验：成功返回 0；失败打印原因返回 1
 settings_validate() {
   local k="$1" v="$2" c ok=0 n
   case "$k" in
+    LISTEN) listen_norm "$v" >/dev/null || return 1; return 0;;
     SOCKS_PORT) [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -ge 1 ] && [ "$v" -le 65535 ] || { log_err "端口应为 1-65535"; return 1; }; return 0;;
     MTU) [ "$v" = auto ] || { [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -ge 576 ] && [ "$v" -le 9000 ]; } || { log_err "MTU 应为 auto 或 576-9000"; return 1; }; return 0;;
     BACKOFF) [[ "$v" =~ ^[0-9]+([[:space:]]+[0-9]+)*$ ]] || { log_err "退避序列应为空格分隔的秒数，例如 5 30 60"; return 1; }; return 0;;
@@ -1377,6 +1421,7 @@ cleanup_ssh_protect_routes() {
 #            各加一行、菜单里加一项即可；主流程、停止流程、状态显示都不用改。
 # ============================================================================
 _FWD_DESC=""    # 实际使用的后端名（写进 state 的 FORWARDER）
+_FWD_UP=""      # 已经监听上的地址（写进 state 的 LISTEN_UP）
 _FWD_STATE=""   # 需要额外写进 state 文件的行
 
 _fwd_avail() {
@@ -1797,7 +1842,7 @@ sup_write_state() {
     echo "MODE=${CFG[MODE]}"; echo "ACCOUNT_INDEX=$(( CFG[ACCOUNT] - 1 ))"; echo "VPN_PROTOCOL=$(sup_proto)"
     if [ "${CFG[MODE]}" != default ]; then
       echo "SOCKS_PORT=${CFG[SOCKS_PORT]}"
-      if [ "${CFG[MODE]}" = netns ]; then echo "LISTEN_ADDR=${CFG[LISTEN]}"; else echo "LISTEN_ADDR=127.0.0.1"; fi
+      if [ "${CFG[MODE]}" = netns ]; then echo "LISTEN_ADDR=${CFG[LISTEN]}"; [ -z "${_FWD_DESC:-}" ] || echo "LISTEN_UP=${_FWD_UP}"; else echo "LISTEN_ADDR=127.0.0.1"; fi
     fi
     if [ "${CFG[MODE]}" = netns ]; then
       echo "GOST_PID=${GOST_PID:-}"; echo "FORWARDER=${_FWD_DESC:-}"
@@ -1827,7 +1872,7 @@ sup_start_proxy() {
   sleep 1; rm -f "$MAIN_YAML"; kill -0 "$GOST_PID" 2>/dev/null || { sup_log "gost 在 netns 中启动失败"; return 1; }
   if [ -z "${_FWD_DESC:-}" ]; then
     _FWD_DESC=""; _FWD_STATE=""
-    _fwd_setup "${CFG[FORWARDER]}" "$port" "${CFG[LISTEN]}" >/dev/null || { sup_log "端口转发（${CFG[FORWARDER]}）配置失败"; return 1; }
+    _fwd_setup "${CFG[FORWARDER]}" "$port" "${CFG[LISTEN]}" >/dev/null && _FWD_UP=${CFG[LISTEN]} || { sup_log "端口转发（${CFG[FORWARDER]}）配置失败"; return 1; }
   fi
   sup_write_state
   sup_log "SOCKS5 已就绪：${CFG[LISTEN]}:${port}（gost pid $GOST_PID，转发 ${_FWD_DESC}）"
@@ -2255,6 +2300,7 @@ start_preflight() {
   local n; n=$(accounts_count)
   [ "${n:-0}" -gt 0 ] || { log_err "还没有 VPN 账户，先在菜单「管理 VPN 账户」添加。"; return 1; }
   settings_validate ACCOUNT "${CFG[ACCOUNT]}" || return 1
+  [ "${CFG[MODE]}" != netns ] || CFG[LISTEN]=$(listen_norm "${CFG[LISTEN]}") || return 1
   ensure_pkg_openconnect
   case "${CFG[MODE]}" in
     netns)
@@ -2263,6 +2309,8 @@ start_preflight() {
       if [ "${CFG[FORWARDER]}" = socat ]; then ensure_cmd_socat || return 1; fi
       _port_usable "${CFG[SOCKS_PORT]}" || { log_err "端口 ${CFG[SOCKS_PORT]} 已被占用，换一个（设置 → SOCKS5 端口）。"; return 1; }
       [ "${CFG[LISTEN]}" = 0.0.0.0 ] && [ -z "${CFG[SOCKS_USER]}" ] && log_warn "SOCKS5 对全部网卡开放且没有认证——任何人都能用你的代理。建议设置认证。"
+      local _a; local -a _as=(); [ -n "${CFG[SOCKS_USER]}" ] || [ "${CFG[LISTEN]}" = 0.0.0.0 ] || IFS=',' read -r -a _as <<<"${CFG[LISTEN]}"
+      for _a in "${_as[@]}"; do if _ip_public "$_a"; then log_warn "${_a} 是公网地址且没有设置密码，任何人都能使用这个代理。"; fi; done
       if [ "${CFG[KILL_SWITCH]}" = proxy ]; then
         [ "$(proxies_count)" -gt 0 ] || { log_err "断线保护设为「回落代理」，但还没有回落代理：先在主菜单 11 或用 ocm proxy add 添加。"; return 1; }
         local fp="${CFG[FALLBACK_PROXY]:-auto}" _l
@@ -2348,6 +2396,7 @@ cmd_start() { # $1=1 交互确认  $2=1 重启：确认和检查都通过后，�
     0) local eg=0; start_probe || eg=$?
        if [ $eg = 1 ]; then
          if [ "$EG_KIND" = extra ]; then log_warn "已登录 VPN，但附加探测地址访问不了。"; else log_warn "已登录 VPN，但访问不了公网。"; fi
+         [ -z "$L_MISS" ] || echo "   $(listen_note)"
          if [ "${CFG[WATCH]}" != on ] || [ "${CFG[AUTO_RECONNECT]}" != on ]; then echo "   当前设置不会自动重连。"
          elif ! systemctl is-active --quiet "$SVC_WATCH" 2>/dev/null; then echo "   观察服务没有运行，不会自动重连。"
          else echo "   后台会继续重试，间隔逐步拉长到 1 小时。"; fi
@@ -2383,9 +2432,9 @@ start_follow() {
 start_probe() {
   local d=0 at="" su="" sp="" t0 last gap
   if _tun_default "${CFG[MODE]}"; then d=1; fi
-  EG_KIND=$(egress_kind "${CFG[MODE]}" $d); EG_CODE=""
+  EG_KIND=$(egress_kind "${CFG[MODE]}" $d); EG_CODE=""; state_listen
   [ "$EG_KIND" != none ] || return 2
-  [ "${CFG[MODE]}" = default ] || at="127.0.0.1:${CFG[SOCKS_PORT]}"
+  [ "${CFG[MODE]}" = default ] || at="$(probe_addr "$L_UP"):${CFG[SOCKS_PORT]}"
   if [ "${CFG[MODE]}" = netns ]; then su=${CFG[SOCKS_USER]}; sp=${CFG[SOCKS_PASS]}; fi
   t0=$(now_s); last=$t0
   for gap in 0 5 8; do
@@ -2397,13 +2446,14 @@ start_probe() {
 }
 
 start_result() {
-  local eg="" su="" sp="" more=""
+  local eg="" su="" sp="" more=""; state_listen
   case "${CFG[MODE]}" in
     netns|ocproxy)
       if [ "${CFG[MODE]}" = netns ]; then su=${CFG[SOCKS_USER]}; sp=${CFG[SOCKS_PASS]}; fi
-      if [ "$EG_KIND" = public ]; then eg=$(_pub_ip -4 "127.0.0.1:${CFG[SOCKS_PORT]}" "$su" "$sp" 2>/dev/null || echo "查询失败"); more="  VPN 出口 ${eg}"; fi
-      log "VPN 已连接：SOCKS5 ${CFG[LISTEN]}:${CFG[SOCKS_PORT]}${EG_CODE:+  探针 ${EG_CODE}}${more}"
-      [ "${CFG[LISTEN]}" = 127.0.0.1 ] && log_info "从自己电脑使用：ssh -N -L ${CFG[SOCKS_PORT]}:127.0.0.1:${CFG[SOCKS_PORT]} <你的VPS>，再把浏览器代理设为 SOCKS5 127.0.0.1:${CFG[SOCKS_PORT]}"
+      if [ "$EG_KIND" = public ]; then eg=$(_pub_ip -4 "$(probe_addr "$L_UP"):${CFG[SOCKS_PORT]}" "$su" "$sp" 2>/dev/null || echo "查询失败"); more="  VPN 出口 ${eg}"; fi
+      if [ -n "$L_UP" ]; then log "VPN 已连接：SOCKS5 $(fmt_listen "$L_UP" "${CFG[SOCKS_PORT]}")${EG_CODE:+  探针 ${EG_CODE}}${more}"; [ -z "$L_MISS" ] || echo "   $(listen_note)"
+      else log "VPN 已连接，但$(listen_note)"; fi
+      case ",$L_UP," in *,127.0.0.1,*|*,0.0.0.0,*) log_info "从自己电脑使用：ssh -N -L ${CFG[SOCKS_PORT]}:127.0.0.1:${CFG[SOCKS_PORT]} <你的VPS>，再把浏览器代理设为 SOCKS5 127.0.0.1:${CFG[SOCKS_PORT]}" ;; esac
       ;;
     default) if [ "$EG_KIND" = public ]; then eg=$(_pub_ip -4 2>/dev/null || echo "查询失败"); log "VPN 已连接（全局模式），本机出口：${eg}"; else log "VPN 已连接（全局模式）"; fi ;;
   esac
@@ -2492,13 +2542,14 @@ cmd_status() {
     printf '定时重连  : 会话满 %s 主动重连%s\n' "$(fmt_dur "$_sr")" "$( [[ "$_ag" =~ ^[0-9]+$ ]] && [ "$_ag" -lt "$_sr" ] && echo "（本次还剩 $(fmt_dur $((_sr - _ag)))）")"
   fi
   if [ -f "$STATE_FILE" ]; then
-    local MODE="" ACCOUNT_INDEX="" VPN_PROTOCOL="" SOCKS_PORT="" LISTEN_ADDR="" FORWARDER="" SOCKS_USER="" SOCKS_PASS="" KILL_SWITCH=""
+    local MODE="" ACCOUNT_INDEX="" VPN_PROTOCOL="" SOCKS_PORT="" FORWARDER="" SOCKS_USER="" SOCKS_PASS="" KILL_SWITCH=""
     # shellcheck disable=SC1090
     . "$STATE_FILE" 2>/dev/null || true
     printf '当前会话  : 账户 %s  模式 %s  协议 %s' "$(account_field $(( ${ACCOUNT_INDEX:-0} + 1 )) 1 2>/dev/null || echo '?')" "${MODE:-?}" "${VPN_PROTOCOL:-?}"
-    [ -n "$SOCKS_PORT" ] && printf '  SOCKS5 %s:%s%s' "${LISTEN_ADDR:-127.0.0.1}" "$SOCKS_PORT" "${SOCKS_USER:+（认证 ${SOCKS_USER}:****）}"
+    state_listen; [ -n "$SOCKS_PORT" ] && [ -n "$L_UP" ] && printf '  SOCKS5 %s%s' "$(fmt_listen "$L_UP" "$SOCKS_PORT")" "${SOCKS_USER:+（认证 ${SOCKS_USER}:****）}"
     [ -n "$FORWARDER" ] && printf '  转发 %s' "$FORWARDER"
     echo
+    [ -z "$L_MISS" ] || printf '代理      : %s\n' "$(listen_note)"
     is_vpn_running && printf 'openconnect: pid %s，已运行 %s\n' "$(cat "$PID_FILE")" "$(fmt_dur "$(ps -o etimes= -p "$(cat "$PID_FILE")" 2>/dev/null | tr -d ' ')")"
     if [ "${KILL_SWITCH:-}" = proxy ]; then
       if [ -r "$FB_STATE_FILE" ]; then
@@ -2594,6 +2645,7 @@ ping_stat() { # 原始 ping -q 输出
 # ---------------- 读取 ocm 状态 ----------------
 read_state() {
   ST_HAVE=0; ST_MODE=""; ST_PROTO=""; ST_PORT=""; ST_FWD=""; ST_USER=""; ST_PASS=""
+  state_listen
   [ -r "$STATE_FILE" ] || return 0
   ST_HAVE=1
   local k v
@@ -2674,7 +2726,7 @@ sample() {
   local proxy=""
   if [ -n "$ST_PORT" ]; then
     S_LISTEN=$(ss -Hlnt "sport = :$ST_PORT" 2>/dev/null | wc -l)
-    proxy="127.0.0.1:${ST_PORT}"
+    proxy="$(probe_addr "$L_UP"):${ST_PORT}"
   fi
   # 出口检查。不检查（none）时既不判断、也不发请求；公网检查时，额外探测 URL 照旧只记录
   S_CHK=$(egress_kind "$ST_MODE" "$S_DEFTUN"); S_EGOK="-"
@@ -2774,8 +2826,8 @@ sample() {
     elif [ "$ST_MODE" = default ] && [ "$S_TUNST" != UP ]; then pr="tun-missing,"
     fi
     if [ -n "$ST_PORT" ]; then
-      # iptables 转发没有监听进程，不能按监听判断
-      [ "$ST_FWD" = iptables ] || [ "$S_LISTEN" -ge 1 ] 2>/dev/null || pr="${pr}socks-not-listening,"
+      # iptables 转发没有监听进程，不能按监听判断；监听地址都还没出现时，没在监听是正常的
+      [ "$ST_FWD" = iptables ] || [ -z "$L_UP" ] || [ "$S_LISTEN" -ge 1 ] 2>/dev/null || pr="${pr}socks-not-listening,"
     fi
     # 进程、网卡、代理都正常，只是出口不通 = 能登录但上不了网
     [ "$S_EGOK" != 0 ] || pr="${pr}no-egress(${S_CHK}:${EG_CODE}),"
@@ -2832,7 +2884,7 @@ snapshot() { # 标签
     ping -n -c 3 -w 4 1.1.1.1 2>&1 | tail -n 2
     timeout 6 ip netns exec "$NETNS_NAME" ping -n -c 3 -w 4 "$TUN_PING_TARGET" 2>&1 | tail -n 2
     timeout 6 ip netns exec "$NETNS_NAME" getent ahostsv4 www.gstatic.com 2>&1 | head -n 2
-    [ -n "${ST_PORT:-}" ] && _curl_socks "127.0.0.1:${ST_PORT}" "$ST_USER" "$ST_PASS" -s -o /dev/null -w "socks probe: code=%{http_code} total=%{time_total}s\n" --max-time 10 "$PROBE_URL" 2>&1
+    [ -n "${ST_PORT:-}" ] && echo "listen set=$L_ADDR up=${L_UP:-none}" && _curl_socks "$(probe_addr "$L_UP"):${ST_PORT}" "$ST_USER" "$ST_PASS" -s -o /dev/null -w "socks probe: code=%{http_code} total=%{time_total}s\n" --max-time 10 "$PROBE_URL" 2>&1
     sec "内存 / OOM / 内核消息（最近 30 分钟）"
     free -m; ps -eo pid,rss,comm --sort=-rss | head -n 8
     timeout 10 journalctl -k --since "-30min" --no-pager -o short-iso 2>/dev/null | tail -n 60
@@ -3295,6 +3347,16 @@ settings_edit_item() {
       [ -z "$a" ] && return 0
       [[ "$a" =~ ^[0-9]+$ ]] && [ "$a" -ge 1 ] && [ "$a" -le ${#cs[@]} ] || { log_err "无效编号"; _pause; return 0; }
       v=${cs[$((a-1))]%%:*} ;;
+    listen)
+      j=0; for c in "${cs[@]}"; do j=$((j+1)); printf '  %d) %s  %s\n' "$j" "${c#*:}" "$(echo -e "${C_GREY}[${c%%:*}]${C_RESET}")"; done
+      echo "  3) 自己填（多个用逗号分隔）"
+      read -rp "选择编号（回车保持不变）: " a || return 0
+      case "$a" in
+        "") return 0 ;;
+        1|2) v=${cs[$((a-1))]%%:*} ;;
+        3) read -rp "监听地址，例如 127.0.0.1,10.0.0.5（回车保持不变）: " v || return 0; [ -n "$v" ] || return 0 ;;
+        *) log_err "无效编号"; _pause; return 0 ;;
+      esac ;;
     int|text)
       local letters=abcdefghij
       j=0; for c in "${cs[@]}"; do printf '  %s) %s  %s\n' "${letters:$j:1}" "${c#*:}" "$(echo -e "${C_GREY}[${c%%:*}]${C_RESET}")"; j=$((j+1)); done
@@ -3326,6 +3388,7 @@ settings_edit_item() {
       log "已设置：$(cfg_label SOCKS_AUTH)"; _settings_restart_note "$k" "$target"; _pause; return 0 ;;
   esac
   settings_validate "$k" "$v" || { _pause; return 0; }
+  [ "$k" != LISTEN ] || v=$(listen_norm "$v")
   old=${CFG[$k]}; CFG[$k]=$v
   if [ "$target" = ovr ]; then
     OVR[$k]=$v; log "本次使用：$(cfg_label "$k")"
@@ -3418,11 +3481,12 @@ show_status() {
       *)            title "  VPN 状态: ${C_YELLOW}🟡 ${ph:-启动中}${C_RESET}" ;;
     esac
     if [ -f "$STATE_FILE" ]; then
-      local MODE="" ACCOUNT_INDEX="" VPN_PROTOCOL="" SOCKS_PORT="" LISTEN_ADDR="" FORWARDER="" SOCKS_USER="" SOCKS_PASS="" KILL_SWITCH=""
+      local MODE="" ACCOUNT_INDEX="" VPN_PROTOCOL="" SOCKS_PORT="" FORWARDER="" SOCKS_USER="" SOCKS_PASS="" KILL_SWITCH=""
       # shellcheck disable=SC1090
       . "$STATE_FILE" 2>/dev/null || true
       echo -e "    ${C_BOLD}账户:${C_RESET} $(account_field $(( ${ACCOUNT_INDEX:-0} + 1 )) 1 2>/dev/null || echo '?')   ${C_BOLD}模式:${C_RESET} ${MODE:-?}   ${C_BOLD}协议:${C_RESET} ${VPN_PROTOCOL:-?}"
-      [ -n "$SOCKS_PORT" ] && echo -e "    ${C_BOLD}SOCKS5:${C_RESET} ${LISTEN_ADDR:-127.0.0.1}:${SOCKS_PORT}${SOCKS_USER:+ （认证 ${SOCKS_USER}:****）}${FORWARDER:+ ${C_GREY}by ${FORWARDER}${C_RESET}}"
+      state_listen; [ -n "$SOCKS_PORT" ] && [ -n "$L_UP" ] && echo -e "    ${C_BOLD}SOCKS5:${C_RESET} $(fmt_listen "$L_UP" "$SOCKS_PORT")${SOCKS_USER:+ （认证 ${SOCKS_USER}:****）}${FORWARDER:+ ${C_GREY}by ${FORWARDER}${C_RESET}}"
+      [ -z "$L_MISS" ] || echo -e "    ${C_YELLOW}$(listen_note $'\n      ')${C_RESET}"
     fi
     if is_vpn_running; then
       local _ag _sr; _ag=$(ps -o etimes= -p "$(cat "$PID_FILE")" 2>/dev/null | tr -d ' ') || true; _sr=$(_dur_to_s "${CFG[SESSION_RESTART]:-off}" 2>/dev/null || echo 0)
@@ -3528,7 +3592,7 @@ OpenConnect Master Manager v${VERSION}
       -m, --mode MODE          netns | default | ocproxy
       -p, --proto PROTO        anyconnect | pulse | nc | gp | fortinet | array
       -P, --port N             SOCKS5 端口
-          --listen ADDR        127.0.0.1 | 0.0.0.0
+          --listen ADDR        127.0.0.1 | 0.0.0.0 | IP,IP…（逗号分隔）
           --tls-only | --dtls  数据通道：仅 TLS（--no-dtls）/ ESP·DTLS
           --fwd socat|iptables 端口转发方式
           --kill-switch on|off|proxy  断线保护（proxy = 掉线期间改走回落代理）
@@ -3573,7 +3637,7 @@ EOF
 }
 
 INTERACTIVE=0
-_ovr() { settings_validate "$1" "$2" || exit 2; OVR[$1]=$2; }
+_ovr() { settings_validate "$1" "$2" || exit 2; if [ "$1" = LISTEN ]; then OVR[LISTEN]=$(listen_norm "$2"); else OVR[$1]=$2; fi; }
 parse_start_opts() {
   local idx
   while [ $# -gt 0 ]; do
@@ -3628,6 +3692,7 @@ cmd_config() {
          _is_cfg_key "$2" || { log_err "未知设置项：$2（ocm config list 查看）"; return 2; }
          local v="$3"; [ "$2" = ACCOUNT ] && { v=$(account_resolve "$3") || { log_err "找不到账户：$3"; return 2; }; }
          settings_validate "$2" "$v" || return 2
+         [ "$2" != LISTEN ] || v=$(listen_norm "$v")
          local old=${CFG[$2]}; CFG[$2]=$v; settings_save
          _cfg_ev "$2" "$old" "$v"
          log "$2 = $( [ "$2" = SOCKS_PASS ] && echo '****' || cfg_label "$2")"

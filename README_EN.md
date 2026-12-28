@@ -133,6 +133,18 @@ ssh -N -L 8585:127.0.0.1:8585 root@your-VPS
 # then set the browser / application proxy to SOCKS5 127.0.0.1:8585
 ```
 
+<a id="listen-addresses"></a>
+To let other machines on an overlay network (Tailscale, WireGuard, ...) use this proxy without opening it to the internet, enter several listen addresses:
+
+```bash
+ocm config set LISTEN 127.0.0.1,100.64.0.5   # this host + overlay address, comma-separated
+ocm restart
+```
+
+- Only the addresses you enter accept connections. `0.0.0.0` already covers all interfaces and can only be used alone.
+- An address may be missing for a while (for example when the overlay network starts after the VPN at boot): the VPN connects anyway, the address is added within about 30 seconds after it appears, and `ocm status` lists the addresses not listening yet.
+- If you enter a public address without setting a password, starting prints a warning.
+
 ### ⚙️ Settings Overview
 
 Settings are stored in `/etc/oc-master/settings.conf` (`600`). Every item has a detailed description in menu `5) Settings`; you can also view them with `ocm config list -v`.
@@ -146,7 +158,7 @@ Settings are stored in `/etc/oc-master/settings.conf` (`600`). Every item has a 
 | Connection | Tunnel MTU `MTU` | `auto` / 1400 / 1300 / … | Lower it when large files or certain sites stall |
 | Connection | Extra arguments `OC_EXTRA` | Free text | Appended verbatim to openconnect, e.g. `--useragent=…`. Options that carry secrets (such as `--token-secret`) show up in the process arguments: put them in a file with mode 600 (one per line, without the leading `--`, e.g. `token-secret=base32:SECRET`) and enter `--config=FILE` |
 | Proxy | SOCKS5 port `SOCKS_PORT` | Number | netns / ocproxy modes |
-| Proxy | Listen scope `LISTEN` | `127.0.0.1` / `0.0.0.0` | Always set authentication when exposing it externally |
+| Proxy | Listen scope `LISTEN` | `127.0.0.1` / `0.0.0.0` / several IPv4 addresses, comma-separated | netns mode only. Always set authentication when exposing it externally. With several addresses the proxy listens only on those local addresses, see [several listen addresses](#listen-addresses) |
 | Proxy | SOCKS5 authentication `SOCKS_USER`/`SOCKS_PASS` | — | netns mode only. Better enter the password in the [Settings] menu: with `ocm config set` on the command line it stays in the shell history |
 | Proxy | Port forwarder `FORWARDER` | `socat` / `iptables` | socat has an IPv4+IPv6 entry; iptables has an IPv4 entry only |
 | Security | Kill switch `KILL_SWITCH` | `off` / `on` / `proxy` | `on`: when the VPN is down the proxy simply fails and never falls back to the VPS egress; `proxy`: use the [fallback proxies](#fallback-proxy), and behave like `on` if none is reachable (netns only) |
@@ -172,7 +184,7 @@ Settings are stored in `/etc/oc-master/settings.conf` (`600`). Every item has a 
 ocm                      Open the interactive menu
 ocm start [options]      Start with the saved settings; options affect this run only, add --save to make them the default
     -a/--account N|name  -m/--mode netns|default|ocproxy  -p/--proto nc|pulse|anyconnect|…
-    -P/--port N  --listen 127.0.0.1|0.0.0.0  --tls-only|--dtls  --fwd socat|iptables
+    -P/--port N  --listen 127.0.0.1|0.0.0.0|IP,IP  --tls-only|--dtls  --fwd socat|iptables
     --kill-switch on|off|proxy  --fallback NAME|auto  --dns fast|system  --mtu N|auto  --oc-args "…"  --save  -i
 ocm stop | restart [options] | status [-v]
 ocm log report [days] | log tail | log snapshot [label] | log mark <text>

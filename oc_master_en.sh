@@ -752,7 +752,7 @@ SET_REGISTRY=(
   "MTU|text|auto|auto:Auto,1400:1400,1300:1300,1200:1200|Tunnel MTU|Connection"
   "OC_EXTRA|text|||Extra openconnect arguments|Connection"
   "SOCKS_PORT|int|1080|1080:1080,8585:8585|SOCKS5 port|Proxy"
-  "LISTEN|choice|127.0.0.1|127.0.0.1:Local only (access via SSH tunnel),0.0.0.0:All interfaces (publicly exposed)|Listen scope|Proxy"
+  "LISTEN|listen|127.0.0.1|127.0.0.1:Local only (access via SSH tunnel),0.0.0.0:All interfaces (publicly exposed)|Listen scope|Proxy"
   "SOCKS_AUTH|auth|||SOCKS5 authentication|Proxy"
   "FORWARDER|choice|socat|socat:socat process relay (IPv4+IPv6 entry),iptables:iptables double NAT (IPv4 entry only)|Port forwarding method|Proxy"
   "KILL_SWITCH|choice|off|off:Off (proxy uses the VPS egress while the VPN is down),on:On (proxy fails outright while the VPN is down),proxy:Fallback proxy (use the given proxies while the VPN is down; fail if none is reachable)|Kill switch|Security"
@@ -810,6 +810,8 @@ put them in a file with mode 600 and enter --config=FILE. One option per line wi
     SOCKS_PORT) echo "SOCKS5 proxy listen port (netns / ocproxy mode). Must not be in use.";;
     LISTEN) echo "127.0.0.1: only this host can connect; from your own computer use an SSH tunnel: ssh -L port:127.0.0.1:port your-VPS.
 0.0.0.0  : anyone can reach this port - be sure to enable SOCKS5 authentication as well and restrict sources with a firewall.
+your own : listens only on the local addresses you enter, separated by commas, e.g. 127.0.0.1,10.0.0.5 (overlay network address).
+           The VPN still starts if an address is not on this host yet; it is added once it appears.
 (ocproxy mode always listens locally only.)";;
     SOCKS_AUTH) echo "Set a SOCKS5 username/password (netns mode only). Strongly recommended when listening publicly.
 Username must not contain @ : / quotes backslash whitespace; password must not contain / quotes backslash whitespace (they break URL parsing).";;
@@ -899,10 +901,52 @@ _dur_to_s() {
   echo $(( 10#${BASH_REMATCH[2]:-0} * 3600 + 10#${BASH_REMATCH[4]:-0} * 60 ))
 }
 
+# Listen addresses: comma-separated IPv4; prints them without spaces and duplicates; if invalid, says why and returns 1
+listen_norm() {
+  local a out="," re='^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$'; local -a as=()
+  IFS=',' read -r -d '' -a as <<<"$1" || true
+  for a in "${as[@]}"; do
+    a=${a#"${a%%[![:space:]]*}"}; a=${a%"${a##*[![:space:]]}"}
+    [ -n "$a" ] || continue
+    if ! [[ "$a" =~ $re ]] || [ "${BASH_REMATCH[1]}" -gt 223 ] || [ "${BASH_REMATCH[2]}" -gt 255 ] || [ "${BASH_REMATCH[3]}" -gt 255 ] || [ "${BASH_REMATCH[4]}" -gt 255 ] \
+      || { [ "${BASH_REMATCH[1]}" = 0 ] && [ "$a" != 0.0.0.0 ]; }; then log_err "Bad listen address: $a (enter IPv4 addresses of this host, separated by commas)"; return 1; fi
+    case "$out" in *",$a,"*) ;; *) out="$out$a," ;; esac
+  done
+  case "$out" in
+    ,) log_err "The listen address must not be empty"; return 1 ;;
+    *,0.0.0.0,*) [ "$out" = ,0.0.0.0, ] || { log_err "0.0.0.0 already covers all interfaces and cannot be combined with other addresses"; return 1; } ;;
+  esac
+  out=${out#,}; printf '%s\n' "${out%,}"
+}
+# Public address: not in the private, overlay (100.64/10), loopback or link-local ranges
+_ip_public() { ! [[ "$1" =~ ^(10|127|192\.168|169\.254|172\.(1[6-9]|2[0-9]|3[01])|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7]))\. ]]; }
+
+# Listen state from the state file: L_ADDR = all configured addresses, L_UP = already listening, L_MISS = not yet. An old state file without LISTEN_UP counts as all listening
+L_ADDR=127.0.0.1; L_UP=127.0.0.1; L_MISS=""
+state_listen() {
+  local a; local -a as=(); L_MISS=""
+  L_ADDR=$(sed -n 's/^LISTEN_ADDR=//p' "$STATE_FILE" 2>/dev/null || true); L_ADDR=${L_ADDR:-127.0.0.1}; L_UP=$L_ADDR
+  if grep -q '^LISTEN_UP=' "$STATE_FILE" 2>/dev/null; then L_UP=$(sed -n 's/^LISTEN_UP=//p' "$STATE_FILE"); fi
+  IFS=',' read -r -a as <<<"$L_ADDR"
+  for a in "${as[@]}"; do case ",$L_UP," in *",$a,"*) ;; *) L_MISS="${L_MISS:+$L_MISS, }$a" ;; esac; done
+}
+# Address used to self-test the proxy: $1=L_UP. With nothing listening, connect straight to gost inside the netns
+probe_addr() {
+  case ",$1," in *,127.0.0.1,*|*,0.0.0.0,*) echo 127.0.0.1 ;; ,,) echo "$VETH_NS_IP" ;; *) echo "${1%%,*}" ;; esac
+}
+fmt_listen() { local s=":$2, "; printf '%s:%s' "${1//,/$s}" "$2"; }   # "a,b" 8585 → a:8585, b:8585
+# Says so when some addresses are not listening yet; $1 = separator between the two halves (a line break on narrow screens)
+listen_note() {
+  [ -n "$L_MISS" ] || return 0
+  if [ -n "$L_UP" ]; then echo "Not listening yet: ${L_MISS}; ${1:-}added once it appears."
+  else echo "no listen address exists yet: ${L_MISS}. ${1:-}Proxy unavailable until one appears."; fi
+}
+
 # Validation: returns 0 on success; on failure prints the reason and returns 1
 settings_validate() {
   local k="$1" v="$2" c ok=0 n
   case "$k" in
+    LISTEN) listen_norm "$v" >/dev/null || return 1; return 0;;
     SOCKS_PORT) [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -ge 1 ] && [ "$v" -le 65535 ] || { log_err "Port must be 1-65535"; return 1; }; return 0;;
     MTU) [ "$v" = auto ] || { [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -ge 576 ] && [ "$v" -le 9000 ]; } || { log_err "MTU must be auto or 576-9000"; return 1; }; return 0;;
     BACKOFF) [[ "$v" =~ ^[0-9]+([[:space:]]+[0-9]+)*$ ]] || { log_err "Backoff must be space-separated seconds, e.g. 5 30 60"; return 1; }; return 0;;
@@ -1377,6 +1421,7 @@ cleanup_ssh_protect_routes() {
 #            and an item in the menu; the main flow, stop flow and status display need no changes.
 # ============================================================================
 _FWD_DESC=""    # backend actually used (written as FORWARDER into state)
+_FWD_UP=""      # addresses already listening (written to state as LISTEN_UP)
 _FWD_STATE=""   # extra lines to write into the state file
 
 _fwd_avail() {
@@ -1797,7 +1842,7 @@ sup_write_state() {
     echo "MODE=${CFG[MODE]}"; echo "ACCOUNT_INDEX=$(( CFG[ACCOUNT] - 1 ))"; echo "VPN_PROTOCOL=$(sup_proto)"
     if [ "${CFG[MODE]}" != default ]; then
       echo "SOCKS_PORT=${CFG[SOCKS_PORT]}"
-      if [ "${CFG[MODE]}" = netns ]; then echo "LISTEN_ADDR=${CFG[LISTEN]}"; else echo "LISTEN_ADDR=127.0.0.1"; fi
+      if [ "${CFG[MODE]}" = netns ]; then echo "LISTEN_ADDR=${CFG[LISTEN]}"; [ -z "${_FWD_DESC:-}" ] || echo "LISTEN_UP=${_FWD_UP}"; else echo "LISTEN_ADDR=127.0.0.1"; fi
     fi
     if [ "${CFG[MODE]}" = netns ]; then
       echo "GOST_PID=${GOST_PID:-}"; echo "FORWARDER=${_FWD_DESC:-}"
@@ -1827,7 +1872,7 @@ sup_start_proxy() {
   sleep 1; rm -f "$MAIN_YAML"; kill -0 "$GOST_PID" 2>/dev/null || { sup_log "gost failed to start in netns"; return 1; }
   if [ -z "${_FWD_DESC:-}" ]; then
     _FWD_DESC=""; _FWD_STATE=""
-    _fwd_setup "${CFG[FORWARDER]}" "$port" "${CFG[LISTEN]}" >/dev/null || { sup_log "Port forwarding (${CFG[FORWARDER]}) setup failed"; return 1; }
+    _fwd_setup "${CFG[FORWARDER]}" "$port" "${CFG[LISTEN]}" >/dev/null && _FWD_UP=${CFG[LISTEN]} || { sup_log "Port forwarding (${CFG[FORWARDER]}) setup failed"; return 1; }
   fi
   sup_write_state
   sup_log "SOCKS5 ready: ${CFG[LISTEN]}:${port} (gost pid $GOST_PID, forwarder ${_FWD_DESC})"
@@ -2255,6 +2300,7 @@ start_preflight() {
   local n; n=$(accounts_count)
   [ "${n:-0}" -gt 0 ] || { log_err "No VPN account yet; add one first via the [Manage VPN accounts] menu."; return 1; }
   settings_validate ACCOUNT "${CFG[ACCOUNT]}" || return 1
+  [ "${CFG[MODE]}" != netns ] || CFG[LISTEN]=$(listen_norm "${CFG[LISTEN]}") || return 1
   ensure_pkg_openconnect
   case "${CFG[MODE]}" in
     netns)
@@ -2263,6 +2309,8 @@ start_preflight() {
       if [ "${CFG[FORWARDER]}" = socat ]; then ensure_cmd_socat || return 1; fi
       _port_usable "${CFG[SOCKS_PORT]}" || { log_err "Port ${CFG[SOCKS_PORT]} is already in use; pick another (Settings -> SOCKS5 port)."; return 1; }
       [ "${CFG[LISTEN]}" = 0.0.0.0 ] && [ -z "${CFG[SOCKS_USER]}" ] && log_warn "SOCKS5 is open on all interfaces without authentication - anyone can use your proxy. Setting up authentication is recommended."
+      local _a; local -a _as=(); [ -n "${CFG[SOCKS_USER]}" ] || [ "${CFG[LISTEN]}" = 0.0.0.0 ] || IFS=',' read -r -a _as <<<"${CFG[LISTEN]}"
+      for _a in "${_as[@]}"; do if _ip_public "$_a"; then log_warn "${_a} is a public address and no password is set: anyone can use this proxy."; fi; done
       if [ "${CFG[KILL_SWITCH]}" = proxy ]; then
         [ "$(proxies_count)" -gt 0 ] || { log_err "Kill switch is set to [Fallback proxy], but there are no fallback proxies yet: add one via main menu 11 or ocm proxy add first."; return 1; }
         local fp="${CFG[FALLBACK_PROXY]:-auto}" _l
@@ -2348,6 +2396,7 @@ cmd_start() { # $1=1 interactive confirmation  $2=1 restart: the running session
     0) local eg=0; start_probe || eg=$?
        if [ $eg = 1 ]; then
          if [ "$EG_KIND" = extra ]; then log_warn "Logged in to the VPN, but the extra probe URL cannot be reached."; else log_warn "Logged in to the VPN, but the internet cannot be reached."; fi
+         [ -z "$L_MISS" ] || echo "   $(listen_note)"
          if [ "${CFG[WATCH]}" != on ] || [ "${CFG[AUTO_RECONNECT]}" != on ]; then echo "   Auto-reconnect is off in the current settings."
          elif ! systemctl is-active --quiet "$SVC_WATCH" 2>/dev/null; then echo "   The watch service is not running, so it will not reconnect automatically."
          else echo "   Retries continue in the background, with intervals growing to 1 hour."; fi
@@ -2383,9 +2432,9 @@ start_follow() {
 start_probe() {
   local d=0 at="" su="" sp="" t0 last gap
   if _tun_default "${CFG[MODE]}"; then d=1; fi
-  EG_KIND=$(egress_kind "${CFG[MODE]}" $d); EG_CODE=""
+  EG_KIND=$(egress_kind "${CFG[MODE]}" $d); EG_CODE=""; state_listen
   [ "$EG_KIND" != none ] || return 2
-  [ "${CFG[MODE]}" = default ] || at="127.0.0.1:${CFG[SOCKS_PORT]}"
+  [ "${CFG[MODE]}" = default ] || at="$(probe_addr "$L_UP"):${CFG[SOCKS_PORT]}"
   if [ "${CFG[MODE]}" = netns ]; then su=${CFG[SOCKS_USER]}; sp=${CFG[SOCKS_PASS]}; fi
   t0=$(now_s); last=$t0
   for gap in 0 5 8; do
@@ -2397,13 +2446,14 @@ start_probe() {
 }
 
 start_result() {
-  local eg="" su="" sp="" more=""
+  local eg="" su="" sp="" more=""; state_listen
   case "${CFG[MODE]}" in
     netns|ocproxy)
       if [ "${CFG[MODE]}" = netns ]; then su=${CFG[SOCKS_USER]}; sp=${CFG[SOCKS_PASS]}; fi
-      if [ "$EG_KIND" = public ]; then eg=$(_pub_ip -4 "127.0.0.1:${CFG[SOCKS_PORT]}" "$su" "$sp" 2>/dev/null || echo "lookup-failed"); more="  VPN egress ${eg}"; fi
-      log "VPN connected: SOCKS5 ${CFG[LISTEN]}:${CFG[SOCKS_PORT]}${EG_CODE:+  probe ${EG_CODE}}${more}"
-      [ "${CFG[LISTEN]}" = 127.0.0.1 ] && log_info "To use from your own computer: ssh -N -L ${CFG[SOCKS_PORT]}:127.0.0.1:${CFG[SOCKS_PORT]} <your-VPS>, then set the browser proxy to SOCKS5 127.0.0.1:${CFG[SOCKS_PORT]}"
+      if [ "$EG_KIND" = public ]; then eg=$(_pub_ip -4 "$(probe_addr "$L_UP"):${CFG[SOCKS_PORT]}" "$su" "$sp" 2>/dev/null || echo "lookup-failed"); more="  VPN egress ${eg}"; fi
+      if [ -n "$L_UP" ]; then log "VPN connected: SOCKS5 $(fmt_listen "$L_UP" "${CFG[SOCKS_PORT]}")${EG_CODE:+  probe ${EG_CODE}}${more}"; [ -z "$L_MISS" ] || echo "   $(listen_note)"
+      else log "VPN connected, but $(listen_note)"; fi
+      case ",$L_UP," in *,127.0.0.1,*|*,0.0.0.0,*) log_info "To use from your own computer: ssh -N -L ${CFG[SOCKS_PORT]}:127.0.0.1:${CFG[SOCKS_PORT]} <your-VPS>, then set the browser proxy to SOCKS5 127.0.0.1:${CFG[SOCKS_PORT]}" ;; esac
       ;;
     default) if [ "$EG_KIND" = public ]; then eg=$(_pub_ip -4 2>/dev/null || echo "lookup-failed"); log "VPN connected (global mode), host egress: ${eg}"; else log "VPN connected (global mode)"; fi ;;
   esac
@@ -2492,13 +2542,14 @@ cmd_status() {
     printf 'Auto restart: reconnect when the session reaches %s%s\n' "$(fmt_dur "$_sr")" "$( [[ "$_ag" =~ ^[0-9]+$ ]] && [ "$_ag" -lt "$_sr" ] && echo " (in $(fmt_dur $((_sr - _ag))) for this session)")"
   fi
   if [ -f "$STATE_FILE" ]; then
-    local MODE="" ACCOUNT_INDEX="" VPN_PROTOCOL="" SOCKS_PORT="" LISTEN_ADDR="" FORWARDER="" SOCKS_USER="" SOCKS_PASS="" KILL_SWITCH=""
+    local MODE="" ACCOUNT_INDEX="" VPN_PROTOCOL="" SOCKS_PORT="" FORWARDER="" SOCKS_USER="" SOCKS_PASS="" KILL_SWITCH=""
     # shellcheck disable=SC1090
     . "$STATE_FILE" 2>/dev/null || true
     printf 'Session     : account %s  mode %s  protocol %s' "$(account_field $(( ${ACCOUNT_INDEX:-0} + 1 )) 1 2>/dev/null || echo '?')" "${MODE:-?}" "${VPN_PROTOCOL:-?}"
-    [ -n "$SOCKS_PORT" ] && printf '  SOCKS5 %s:%s%s' "${LISTEN_ADDR:-127.0.0.1}" "$SOCKS_PORT" "${SOCKS_USER:+ (auth ${SOCKS_USER}:****)}"
+    state_listen; [ -n "$SOCKS_PORT" ] && [ -n "$L_UP" ] && printf '  SOCKS5 %s%s' "$(fmt_listen "$L_UP" "$SOCKS_PORT")" "${SOCKS_USER:+ (auth ${SOCKS_USER}:****)}"
     [ -n "$FORWARDER" ] && printf '  forwarder %s' "$FORWARDER"
     echo
+    [ -z "$L_MISS" ] || printf 'Proxy       : %s\n' "$(listen_note)"
     is_vpn_running && printf 'openconnect: pid %s, running for %s\n' "$(cat "$PID_FILE")" "$(fmt_dur "$(ps -o etimes= -p "$(cat "$PID_FILE")" 2>/dev/null | tr -d ' ')")"
     if [ "${KILL_SWITCH:-}" = proxy ]; then
       if [ -r "$FB_STATE_FILE" ]; then
@@ -2594,6 +2645,7 @@ ping_stat() { # raw ping -q output
 # ---------------- Read ocm state ----------------
 read_state() {
   ST_HAVE=0; ST_MODE=""; ST_PROTO=""; ST_PORT=""; ST_FWD=""; ST_USER=""; ST_PASS=""
+  state_listen
   [ -r "$STATE_FILE" ] || return 0
   ST_HAVE=1
   local k v
@@ -2674,7 +2726,7 @@ sample() {
   local proxy=""
   if [ -n "$ST_PORT" ]; then
     S_LISTEN=$(ss -Hlnt "sport = :$ST_PORT" 2>/dev/null | wc -l)
-    proxy="127.0.0.1:${ST_PORT}"
+    proxy="$(probe_addr "$L_UP"):${ST_PORT}"
   fi
   # Egress check. With none, nothing is judged and no request is sent; with the public check, the extra probe URL is still only recorded
   S_CHK=$(egress_kind "$ST_MODE" "$S_DEFTUN"); S_EGOK="-"
@@ -2774,8 +2826,8 @@ sample() {
     elif [ "$ST_MODE" = default ] && [ "$S_TUNST" != UP ]; then pr="tun-missing,"
     fi
     if [ -n "$ST_PORT" ]; then
-      # iptables forwarding has no listening process, so do not judge by that
-      [ "$ST_FWD" = iptables ] || [ "$S_LISTEN" -ge 1 ] 2>/dev/null || pr="${pr}socks-not-listening,"
+      # iptables forwarding has no listening process, so do not judge by that; not listening is also expected while no listen address exists yet
+      [ "$ST_FWD" = iptables ] || [ -z "$L_UP" ] || [ "$S_LISTEN" -ge 1 ] 2>/dev/null || pr="${pr}socks-not-listening,"
     fi
     # Process, interface and proxy are all fine and only the egress fails = logged in but no traffic gets through
     [ "$S_EGOK" != 0 ] || pr="${pr}no-egress(${S_CHK}:${EG_CODE}),"
@@ -2832,7 +2884,7 @@ snapshot() { # tag
     ping -n -c 3 -w 4 1.1.1.1 2>&1 | tail -n 2
     timeout 6 ip netns exec "$NETNS_NAME" ping -n -c 3 -w 4 "$TUN_PING_TARGET" 2>&1 | tail -n 2
     timeout 6 ip netns exec "$NETNS_NAME" getent ahostsv4 www.gstatic.com 2>&1 | head -n 2
-    [ -n "${ST_PORT:-}" ] && _curl_socks "127.0.0.1:${ST_PORT}" "$ST_USER" "$ST_PASS" -s -o /dev/null -w "socks probe: code=%{http_code} total=%{time_total}s\n" --max-time 10 "$PROBE_URL" 2>&1
+    [ -n "${ST_PORT:-}" ] && echo "listen set=$L_ADDR up=${L_UP:-none}" && _curl_socks "$(probe_addr "$L_UP"):${ST_PORT}" "$ST_USER" "$ST_PASS" -s -o /dev/null -w "socks probe: code=%{http_code} total=%{time_total}s\n" --max-time 10 "$PROBE_URL" 2>&1
     sec "Memory / OOM / kernel messages (last 30 minutes)"
     free -m; ps -eo pid,rss,comm --sort=-rss | head -n 8
     timeout 10 journalctl -k --since "-30min" --no-pager -o short-iso 2>/dev/null | tail -n 60
@@ -3295,6 +3347,16 @@ settings_edit_item() {
       [ -z "$a" ] && return 0
       [[ "$a" =~ ^[0-9]+$ ]] && [ "$a" -ge 1 ] && [ "$a" -le ${#cs[@]} ] || { log_err "Invalid number"; _pause; return 0; }
       v=${cs[$((a-1))]%%:*} ;;
+    listen)
+      j=0; for c in "${cs[@]}"; do j=$((j+1)); printf '  %d) %s  %s\n' "$j" "${c#*:}" "$(echo -e "${C_GREY}[${c%%:*}]${C_RESET}")"; done
+      echo "  3) Enter your own (separated by commas)"
+      read -rp "Choose a number (Enter keeps the current value): " a || return 0
+      case "$a" in
+        "") return 0 ;;
+        1|2) v=${cs[$((a-1))]%%:*} ;;
+        3) read -rp "Listen addresses, e.g. 127.0.0.1,10.0.0.5 (Enter keeps the current value): " v || return 0; [ -n "$v" ] || return 0 ;;
+        *) log_err "Invalid number"; _pause; return 0 ;;
+      esac ;;
     int|text)
       local letters=abcdefghij
       j=0; for c in "${cs[@]}"; do printf '  %s) %s  %s\n' "${letters:$j:1}" "${c#*:}" "$(echo -e "${C_GREY}[${c%%:*}]${C_RESET}")"; j=$((j+1)); done
@@ -3326,6 +3388,7 @@ settings_edit_item() {
       log "Set: $(cfg_label SOCKS_AUTH)"; _settings_restart_note "$k" "$target"; _pause; return 0 ;;
   esac
   settings_validate "$k" "$v" || { _pause; return 0; }
+  [ "$k" != LISTEN ] || v=$(listen_norm "$v")
   old=${CFG[$k]}; CFG[$k]=$v
   if [ "$target" = ovr ]; then
     OVR[$k]=$v; log "This run uses: $(cfg_label "$k")"
@@ -3418,11 +3481,12 @@ show_status() {
       *)            title "  VPN status: ${C_YELLOW}🟡 ${ph:-starting}${C_RESET}" ;;
     esac
     if [ -f "$STATE_FILE" ]; then
-      local MODE="" ACCOUNT_INDEX="" VPN_PROTOCOL="" SOCKS_PORT="" LISTEN_ADDR="" FORWARDER="" SOCKS_USER="" SOCKS_PASS="" KILL_SWITCH=""
+      local MODE="" ACCOUNT_INDEX="" VPN_PROTOCOL="" SOCKS_PORT="" FORWARDER="" SOCKS_USER="" SOCKS_PASS="" KILL_SWITCH=""
       # shellcheck disable=SC1090
       . "$STATE_FILE" 2>/dev/null || true
       echo -e "    ${C_BOLD}Account:${C_RESET} $(account_field $(( ${ACCOUNT_INDEX:-0} + 1 )) 1 2>/dev/null || echo '?')   ${C_BOLD}Mode:${C_RESET} ${MODE:-?}   ${C_BOLD}Protocol:${C_RESET} ${VPN_PROTOCOL:-?}"
-      [ -n "$SOCKS_PORT" ] && echo -e "    ${C_BOLD}SOCKS5:${C_RESET} ${LISTEN_ADDR:-127.0.0.1}:${SOCKS_PORT}${SOCKS_USER:+ (auth ${SOCKS_USER}:****)}${FORWARDER:+ ${C_GREY}by ${FORWARDER}${C_RESET}}"
+      state_listen; [ -n "$SOCKS_PORT" ] && [ -n "$L_UP" ] && echo -e "    ${C_BOLD}SOCKS5:${C_RESET} $(fmt_listen "$L_UP" "$SOCKS_PORT")${SOCKS_USER:+ (auth ${SOCKS_USER}:****)}${FORWARDER:+ ${C_GREY}by ${FORWARDER}${C_RESET}}"
+      [ -z "$L_MISS" ] || echo -e "    ${C_YELLOW}$(listen_note $'\n      ')${C_RESET}"
     fi
     if is_vpn_running; then
       local _ag _sr; _ag=$(ps -o etimes= -p "$(cat "$PID_FILE")" 2>/dev/null | tr -d ' ') || true; _sr=$(_dur_to_s "${CFG[SESSION_RESTART]:-off}" 2>/dev/null || echo 0)
@@ -3528,7 +3592,7 @@ Usage: ocm [command] [options]
       -m, --mode MODE          netns | default | ocproxy
       -p, --proto PROTO        anyconnect | pulse | nc | gp | fortinet | array
       -P, --port N             SOCKS5 port
-          --listen ADDR        127.0.0.1 | 0.0.0.0
+          --listen ADDR        127.0.0.1 | 0.0.0.0 | IP,IP... (comma-separated)
           --tls-only | --dtls  data channel: TLS only (--no-dtls) / ESP·DTLS
           --fwd socat|iptables port forwarding method
           --kill-switch on|off|proxy  kill switch (proxy = use the fallback proxies while the VPN is down)
@@ -3573,7 +3637,7 @@ EOF
 }
 
 INTERACTIVE=0
-_ovr() { settings_validate "$1" "$2" || exit 2; OVR[$1]=$2; }
+_ovr() { settings_validate "$1" "$2" || exit 2; if [ "$1" = LISTEN ]; then OVR[LISTEN]=$(listen_norm "$2"); else OVR[$1]=$2; fi; }
 parse_start_opts() {
   local idx
   while [ $# -gt 0 ]; do
@@ -3628,6 +3692,7 @@ cmd_config() {
          _is_cfg_key "$2" || { log_err "Unknown setting: $2 (see ocm config list)"; return 2; }
          local v="$3"; [ "$2" = ACCOUNT ] && { v=$(account_resolve "$3") || { log_err "Account not found: $3"; return 2; }; }
          settings_validate "$2" "$v" || return 2
+         [ "$2" != LISTEN ] || v=$(listen_norm "$v")
          local old=${CFG[$2]}; CFG[$2]=$v; settings_save
          _cfg_ev "$2" "$old" "$v"
          log "$2 = $( [ "$2" = SOCKS_PASS ] && echo '****' || cfg_label "$2")"
