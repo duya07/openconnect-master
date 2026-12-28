@@ -50,4 +50,15 @@ cl "mkdir -p /var/lib/oc-master; printf 'BOOT=other\nROUTE=default via 198.51.10
 check_eq "重启过：不恢复旧路由" "" "$(cl 'ip -4 route show default')"
 check_eq "重启过：DNS 写回" "nameserver 192.0.2.53" "$(cl 'cat /etc/resolv.conf')"
 check_eq "重启过：存档已删除" "" "$(cl 'ls /var/lib/oc-master/host-net.saved 2>/dev/null')"
+
+# 本机原本就没有 resolv.conf：不算存档失败，路由照样存、照样恢复
+cl_up; cl "umount /etc/resolv.conf; rm -f /etc/resolv.conf"
+require "resolv.conf 确实没有了" clq '[ ! -e /etc/resolv.conf ]'
+cl "sed '\$d' /opt/ocm/oc_master.sh > /tmp/lib.sh; bash -c '. /tmp/lib.sh; set +e; hostnet_save'"
+R0=$(cl 'ip -4 route show default')
+check_has "没有 resolv.conf：仍存下路由" "ROUTE=default via" "$(cl 'cat /var/lib/oc-master/host-net.saved 2>/dev/null')"
+check_lacks "没有 resolv.conf：不算写入失败" "save-failed" "$(events)"
+cl "ip route del default; printf '#@VPNC_GENERATED@\nnameserver 10.77.0.1\n' > /etc/resolv.conf; ocm _recover_net"
+check_eq "没有 resolv.conf：默认路由恢复" "$R0" "$(cl 'ip -4 route show default')"
+check "没有 resolv.conf：不会写出 0 字节的文件" clq '[ -s /etc/resolv.conf ]'
 finish

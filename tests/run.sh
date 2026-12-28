@@ -71,12 +71,13 @@ record() { # 名称 退出码 输出文件
 }
 
 run_unit() {
+  # /small：只有 4 KB 的 tmpfs，用来造"磁盘写满"
   local t n lang src rc
   for t in "$HERE"/unit/[a-z]*.sh; do
     n=$(basename "$t" .sh); picked "$n" || continue
     for lang in zh en; do
       if [ $lang = zh ]; then src=$OCM_ZH; else src=$OCM_EN; fi
-      docker run --rm --name "$RUN-unit-$n-$lang" --network none -e "T_NAME=unit/${n}[$lang]" -e "OCM_LANG=$lang" \
+      docker run --rm --name "$RUN-unit-$n-$lang" --network none --tmpfs /small:size=4k -e "T_NAME=unit/${n}[$lang]" -e "OCM_LANG=$lang" \
         -v "$HERE":/tests:ro -v "$src":/src/oc_master.sh:ro "$IMAGE" timeout 120 bash "/tests/unit/$n.sh" >"$OUT/u" 2>&1 </dev/null; rc=$?
       record "unit/${n}[$lang]" $rc "$OUT/u"
     done

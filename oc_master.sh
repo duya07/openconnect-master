@@ -1467,14 +1467,17 @@ _fwd_teardown_iptables() {
 
 # 整机模式：openconnect 被强杀（如内存不足）时来不及运行 vpnc-script 的还原步骤，整机会没有默认路由、DNS 还指向 VPN。
 # 所以每次连接前先存一份，退出后按存档恢复。文件格式：BOOT= 一行、ROUTE= 若干行、分隔行，之后是 resolv.conf 原文
+# 任何一步写不进去（例如磁盘满）就整份丢掉：半份存档会让恢复出错。本机原本没有 resolv.conf 不算失败
 hostnet_save() {
   [ ! -f "$HOSTNET_SAVED" ] || return 0
   local r; r=$("$IP_CMD" -4 route show default 2>/dev/null | grep -vE ' dev (tun|ocmtun)' | sed -E 's/ (linkdown|dead)//g' || true)
   [ -n "$r" ] || return 0
-  mkdir -p "$DEPS_STATE_DIR"
-  ( umask 077
-    { echo "BOOT=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"; sed 's/^/ROUTE=/' <<<"$r"; echo "--- resolv.conf"; cat /etc/resolv.conf 2>/dev/null; } > "$HOSTNET_SAVED.tmp" )
-  mv -f "$HOSTNET_SAVED.tmp" "$HOSTNET_SAVED"
+  if mkdir -p "$DEPS_STATE_DIR" 2>/dev/null && ( umask 077
+    { echo "BOOT=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" && sed 's/^/ROUTE=/' <<<"$r" && echo "--- resolv.conf" \
+      && { [ ! -e /etc/resolv.conf ] || cat /etc/resolv.conf; }; } > "$HOSTNET_SAVED.tmp" ) 2>/dev/null \
+    && mv -f "$HOSTNET_SAVED.tmp" "$HOSTNET_SAVED" 2>/dev/null; then return 0; fi
+  rm -f "$HOSTNET_SAVED.tmp"; ev "NET save-failed $HOSTNET_SAVED"
+  return 1
 }
 # 可重复调用，没有需要恢复的就什么都不做。只补"现在缺的"：没有任何 IPv4 默认路由才补路由（重启过机器则不补）；
 # resolv.conf 仍是 VPN 写的那份才写回，用覆盖内容的方式，符号链接保持原样
@@ -1488,7 +1491,8 @@ hostnet_recover() {
       if "$IP_CMD" route add $l 2>/dev/null; then ev "NET restored default route: $l"; else ok=0; ev "NET restore-failed route: $l"; fi
     done < <(sed -n '/^--- /q; s/^ROUTE=//p' "$HOSTNET_SAVED")
   fi
-  if grep -q VPNC_GENERATED /etc/resolv.conf 2>/dev/null; then
+  # 存档里没有 DNS 内容（缺分隔行，或分隔行之后是空的）就不碰 resolv.conf，免得写成空文件
+  if grep -q VPNC_GENERATED /etc/resolv.conf 2>/dev/null && sed '1,/^--- resolv.conf$/d' "$HOSTNET_SAVED" 2>/dev/null | _gq .; then
     if sed '1,/^--- resolv.conf$/d' "$HOSTNET_SAVED" 2>/dev/null > /etc/resolv.conf; then ev "NET restored resolv.conf"; else ok=0; ev "NET restore-failed resolv.conf"; fi
   fi
   [ $ok = 0 ] || rm -f "$HOSTNET_SAVED"

@@ -1467,14 +1467,17 @@ _fwd_teardown_iptables() {
 
 # Default mode: if openconnect is killed hard (e.g. out of memory) vpnc-script never runs its restore step, leaving the host without a default route and with the VPN's DNS.
 # So a copy is saved before each connection and restored afterwards. File format: one BOOT= line, some ROUTE= lines, a separator, then resolv.conf verbatim
+# If any step cannot be written (e.g. disk full) the whole copy is dropped: half a copy would break the restore. A host without resolv.conf is not a failure
 hostnet_save() {
   [ ! -f "$HOSTNET_SAVED" ] || return 0
   local r; r=$("$IP_CMD" -4 route show default 2>/dev/null | grep -vE ' dev (tun|ocmtun)' | sed -E 's/ (linkdown|dead)//g' || true)
   [ -n "$r" ] || return 0
-  mkdir -p "$DEPS_STATE_DIR"
-  ( umask 077
-    { echo "BOOT=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"; sed 's/^/ROUTE=/' <<<"$r"; echo "--- resolv.conf"; cat /etc/resolv.conf 2>/dev/null; } > "$HOSTNET_SAVED.tmp" )
-  mv -f "$HOSTNET_SAVED.tmp" "$HOSTNET_SAVED"
+  if mkdir -p "$DEPS_STATE_DIR" 2>/dev/null && ( umask 077
+    { echo "BOOT=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" && sed 's/^/ROUTE=/' <<<"$r" && echo "--- resolv.conf" \
+      && { [ ! -e /etc/resolv.conf ] || cat /etc/resolv.conf; }; } > "$HOSTNET_SAVED.tmp" ) 2>/dev/null \
+    && mv -f "$HOSTNET_SAVED.tmp" "$HOSTNET_SAVED" 2>/dev/null; then return 0; fi
+  rm -f "$HOSTNET_SAVED.tmp"; ev "NET save-failed $HOSTNET_SAVED"
+  return 1
 }
 # Safe to call repeatedly; does nothing if there is nothing to restore. Only fills in what is missing: the route only if there is no IPv4 default route at all (never after a reboot);
 # resolv.conf only if it is still the one written by the VPN. The content is overwritten in place, so a symlink stays a symlink
@@ -1488,7 +1491,8 @@ hostnet_recover() {
       if "$IP_CMD" route add $l 2>/dev/null; then ev "NET restored default route: $l"; else ok=0; ev "NET restore-failed route: $l"; fi
     done < <(sed -n '/^--- /q; s/^ROUTE=//p' "$HOSTNET_SAVED")
   fi
-  if grep -q VPNC_GENERATED /etc/resolv.conf 2>/dev/null; then
+  # If the copy has no DNS content (separator missing, or nothing after it) leave resolv.conf alone, so it is never emptied
+  if grep -q VPNC_GENERATED /etc/resolv.conf 2>/dev/null && sed '1,/^--- resolv.conf$/d' "$HOSTNET_SAVED" 2>/dev/null | _gq .; then
     if sed '1,/^--- resolv.conf$/d' "$HOSTNET_SAVED" 2>/dev/null > /etc/resolv.conf; then ev "NET restored resolv.conf"; else ok=0; ev "NET restore-failed resolv.conf"; fi
   fi
   [ $ok = 0 ] || rm -f "$HOSTNET_SAVED"
