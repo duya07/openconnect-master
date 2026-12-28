@@ -402,6 +402,7 @@ ip netns exec ocm_vpn_space ss -lntp            # gost listens inside the netns
 - 🔧 **Fixed**: with a loopback DNS server on the host (Ubuntu's default `127.0.0.53`) and the kill switch off, Netns mode could not resolve the gateway and never connected. The real upstream servers recorded by systemd-resolved are now used
 - 🔧 **Fixed**: restart (menu 2 / `ocm restart`) used to stop first and check afterwards, so cancelling or a failed check left the VPN down. It now stops only after confirmation and all checks have passed
 - 🔧 **Fixed**: with the kill switch on, a VPN gateway whose name moved to a new address was still contacted at the old one. The name is now resolved again before each reconnect
+- 🔧 **Fixed**: if the network was not ready at boot (no default route, or the gateway name did not resolve yet) the service gave up, so connecting at boot did not work. It now retries after 5 / 10 / 20 / 30 / 60 seconds and then every 60 seconds, logs what it is waiting for, and `ocm stop` interrupts it at any time
 
 ### v8.2.0 (2026-11-13)
 

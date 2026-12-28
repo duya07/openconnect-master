@@ -1732,7 +1732,7 @@ gw_refresh() {
 # Kill switch (netns only): inside netns only the tunnel is allowed; the VPN gateway itself and veth replies are exceptions
 ks_apply() {
   local NSX=("$IP_CMD" netns exec "$NETNS_NAME")
-  GW_IP=$(getent ahostsv4 "$GW_NAME" 2>/dev/null | awk 'NR==1{print $1}')
+  [ -n "$GW_IP" ] || GW_IP=$(getent ahostsv4 "$GW_NAME" 2>/dev/null | awk 'NR==1{print $1}')
   [ -n "$GW_IP" ] || { sup_log "Kill switch: cannot resolve gateway $GW_NAME"; return 1; }
   "${NSX[@]}" iptables -w -A OUTPUT -o lo -j ACCEPT &&
   "${NSX[@]}" iptables -w -A OUTPUT -o tun+ -j ACCEPT &&
@@ -1895,6 +1895,29 @@ sup_classify() {
 # sleep that can be interrupted by SIGTERM
 sup_sleep() { local end=$(( $(now_s) + $1 )); while [ "$(now_s)" -lt "$end" ] && [ "$SUP_STOP" = 0 ]; do fb_tick; sleep 1 & wait $! 2>/dev/null; done; }
 
+# Wait for the network before starting: with no default route yet, or a gateway name that does not resolve (common right after boot), retry later instead of exiting as a configuration error.
+# Nothing on the network has been touched yet, and this does not count towards reconnects per hour. Returns 1 if asked to stop while waiting
+sup_wait_net() {
+  local -a w=(5 10 20 30 60); local i=0 d db=ahosts f="$RUN_DIR/gw-lookup"
+  [ "${CFG[MODE]}" = netns ] && db=ahostsv4
+  set_phase connecting
+  while [ "$SUP_STOP" = 0 ]; do
+    d=${w[$i]}; [ $i -ge $(( ${#w[@]} - 1 )) ] || i=$((i+1))
+    if ! "$IP_CMD" -4 route show default 2>/dev/null | _gq .; then
+      ev "SUP wait-net reason=no-default-route retry=${d}s"; sup_log "No default route yet, retrying in ${d} s."
+    else
+      timeout 8 getent "$db" "$GW_NAME" > "$f" 2>/dev/null & wait $! 2>/dev/null
+      [ "$SUP_STOP" = 0 ] || break
+      if [ -s "$f" ]; then
+        [ "${CFG[MODE]}" = netns ] && GW_IP=$(awk 'NR==1{print $1}' "$f"); rm -f "$f"; return 0
+      fi
+      ev "SUP wait-net reason=gateway-unresolved host=$GW_NAME retry=${d}s"; sup_log "Gateway $GW_NAME does not resolve right now, retrying in ${d} s."
+    fi
+    sup_sleep "$d"
+  done
+  rm -f "$f"; return 1
+}
+
 # Planned restart: once the session (since openconnect started) reaches SESSION_RESTART, let it log out normally; the main loop reconnects right away.
 # Settings are re-read every 30 seconds, so changes apply immediately; KILL if it is still running 20 seconds after TERM.
 PLANNED_SENT=0; LR_AT=0
@@ -1955,6 +1978,7 @@ _supervise() {
   if ! account_load "${CFG[ACCOUNT]}"; then set_phase failed:account; ev "SUP fail reason=account"; exit 3; fi
   GW_NAME=$(gw_host_of "${CFG[ACCOUNT]}")
   sup_log "Account: ${VPN_DESC} (protocol $(sup_proto))  Mode: ${CFG[MODE]}  Data channel: ${CFG[DATA_CHANNEL]}"
+  if ! sup_wait_net; then ev "SUP stop reason=requested sessions=0"; set_phase stopped; sup_log "Stopped (requested)"; exit 0; fi
 
   case "${CFG[MODE]}" in
     netns)
