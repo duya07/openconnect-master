@@ -2850,8 +2850,10 @@ outage_step() {
 }
 outage_kicked() { OUT_LEVEL=$((OUT_LEVEL+1)); OUT_KICK=$1; outage_save; }
 # 状态页用：能登录但出不了公网时的一句话；不是这种情况返回 1。$1=括号前插入的内容（窄屏换行用，可省略）
+# 只在 VPN 在线、观察服务在运行时才说：重连途中并没有登录着；观察服务停了，留下的故障记录就过时了
 egress_line() {
   local what="出不了公网" now d more=""
+  [ "$(get_phase)" = up ] && systemctl is-active --quiet "$SVC_WATCH" 2>/dev/null || return 1
   [ -f "$STATE_FILE" ] && outage_load && [ "$OUT_START" -gt 0 ] || return 1
   case "$OUT_WHY" in "no-egress(extra"*) what="附加探测地址访问不了" ;; no-egress*) : ;; *) return 1 ;; esac
   now=$(now_s); d=$(( $(outage_due) - now )); [ $d -ge 0 ] || d=0

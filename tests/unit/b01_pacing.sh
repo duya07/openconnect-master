@@ -33,7 +33,7 @@ check_eq "off" none "$(kind off $U netns 1)"
 is_zh && check_has "extra 没填时设置里有提示" "等于不检查" "$(lib 'settings_defaults; CFG[EGRESS_CHECK]=extra; cfg_label EGRESS_CHECK')"
 
 settings 'ACCOUNT=1' 'DEGRADED_WAIT=90'; touch /run/oc_manager.state
-line() { echo "$1" > "$O"; lib 'settings_load; now_s() { echo 1000300; }; egress_line; echo "rc=$?"'; }
+line() { echo "$1" > "$O"; echo 'up 1' > /run/oc-master/phase; lib 'settings_load; systemctl() { return 0; }; now_s() { echo 1000300; }; egress_line; echo "rc=$?"'; }
 if is_zh; then
   check_eq "状态文案" "已登录，但出不了公网（已持续 5m00s，第 1 次重连，下次约 1m30s 后）
 rc=0" "$(line '1000000 1 1000090 0 0 no-egress(public:000)')"

@@ -2850,8 +2850,10 @@ outage_step() {
 }
 outage_kicked() { OUT_LEVEL=$((OUT_LEVEL+1)); OUT_KICK=$1; outage_save; }
 # For the status pages: one line when logged in but no traffic gets through; returns 1 otherwise. $1=inserted before the parenthesis (line break for narrow screens, optional)
+# Only while the VPN is up and the watch service runs: during a reconnect nothing is logged in, and once the watch service stops the outage record it left is out of date
 egress_line() {
   local what="the internet cannot be reached" now d more=""
+  [ "$(get_phase)" = up ] && systemctl is-active --quiet "$SVC_WATCH" 2>/dev/null || return 1
   [ -f "$STATE_FILE" ] && outage_load && [ "$OUT_START" -gt 0 ] || return 1
   case "$OUT_WHY" in "no-egress(extra"*) what="the extra probe URL cannot be reached" ;; no-egress*) : ;; *) return 1 ;; esac
   now=$(now_s); d=$(( $(outage_due) - now )); [ $d -ge 0 ] || d=0
