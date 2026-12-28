@@ -396,6 +396,8 @@ ip netns exec ocm_vpn_space ss -lntp            # gost listens inside the netns
 - 🔧 **Fixed**: an invalid cron expression made the menu exit without an explanation. The reason given by crontab is now shown, the menu stays open and existing jobs are left alone
 - 🔧 **Fixed**: pressing `t` (this run only) and then `s` before starting also wrote the temporary values into the settings file; command-line options such as `-P` did the same. `s` now saves only what you change in `s`
 - 🔒 **Security**: installing gost no longer downloads and runs a remote script. The v3.2.6 package is fetched from the GitHub release and installed only if it matches the built-in sha256; an existing gost is left alone. amd64, arm64, armv7 and 386 are supported; other architectures get a manual-install hint
+- 🔒 **Security**: the SOCKS5 password no longer shows up in process arguments, incident snapshots or the event log: gost v3 is started from a temporary mode-600 config file (deleted once started), the self-test curl reads the password from stdin, snapshots mask credentials in process arguments, and changes to `SOCKS_USER` / `SOCKS_PASS` / `OC_EXTRA` / `EXTRA_PROBE_URL` are logged only as changed. The old gost v2 still needs the command line; you are told to upgrade
+- 🔧 **Fixed**: a SOCKS5 password containing characters such as `#` or `%` kept the proxy from starting, or took effect as something else. It now works exactly as typed (also while the fallback proxy is in use)
 
 ### v8.2.0 (2026-11-13)
 

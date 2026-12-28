@@ -42,6 +42,7 @@ esac
 H
 chmod +x /run/gw/http.sh
 socat TCP4-LISTEN:80,fork,reuseaddr EXEC:/run/gw/http.sh &
+echo "nameserver 127.0.0.1" > /etc/resolv.conf   # 网关自己（备用代理用例）也用下面的 DNS
 echo "$GW_IP" > /run/gw/dns-ip
 # 两个守护循环：停掉进程就会重新拉起；/run/gw/dns-off 存在时 DNS 不应答
 ( while :; do

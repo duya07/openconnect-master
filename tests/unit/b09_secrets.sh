@@ -43,4 +43,12 @@ E=$(cat "$LOGD/events.log")
 check_lacks "菜单修改：事件不含 OC_EXTRA 的值" LEAKMENU "$E"
 check_lacks "菜单修改：事件不含 SOCKS 用户名" LEAKUSR2 "$E"
 check_lacks "菜单修改：事件不含 SOCKS 密码" LEAKPAS2 "$E"
+
+# gost v2 不认 v3 的配置文件，仍走命令行：用户名密码要按 URL 编码，并提示会出现在进程参数里
+pkill -x gost
+printf '#!/bin/bash\n[ "$1" = -V ] && { echo "gost 2.11.5 (go1.18.3 linux/amd64)"; exit; }\necho "$@" > /tmp/gost2.args; exec sleep 60\n' > /opt/fake/gost
+printf '#!/bin/bash\n[ "$1 $2" = "netns exec" ] && { shift 3; exec "$@"; }\nexit 0\n' > /opt/fake/ip; chmod +x /opt/fake/gost /opt/fake/ip
+OUT=$(PATH=/opt/fake:$PATH lib "settings_defaults; CFG[SOCKS_USER]=bob; CFG[SOCKS_PASS]='p%23w#x'; CFG[SOCKS_PORT]=8585; sup_start_proxy" 2>&1)
+check_eq "gost v2：密码按 URL 编码" "-L=socks5://bob:p%2523w%23x@192.168.200.2:8585" "$(cat /tmp/gost2.args 2>/dev/null)"
+is_zh && check_has "gost v2：提示建议升级" "gost 版本较旧，SOCKS 密码会出现在进程参数里，建议升级到 v3。" "$OUT"
 finish

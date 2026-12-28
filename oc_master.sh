@@ -43,6 +43,7 @@ PLANNED_REQ="${RUN_DIR}/planned-restart" # supervisor 自己发起的定时重�
 FB_STATE_FILE="${RUN_DIR}/fallback"          # 正在回落时存在：起始时间 IP:端口 显示名
 FB_GOST_PID_FILE="${RUN_DIR}/fallback-gost.pid"
 FB_YAML="${RUN_DIR}/fallback-gost.yaml"      # 回落 gost 的配置（600，含代理密码；gost 启动后即删除）
+MAIN_YAML="${RUN_DIR}/main-gost.yaml"        # 主代理 gost 的配置（600，含 SOCKS5 密码；gost 启动后即删除）
 SESSION_LOG="${RUN_DIR}/oc-session.log"  # 当前这次 openconnect 的输出（判断退出原因用）
 LOG_DIR="/var/log/oc-master"
 EVENTS="${LOG_DIR}/events.log"
@@ -106,6 +107,17 @@ fmt_dur() { # 秒 → 1d02h03m / 1h02m03s / 2m03s / 5s
 # 脱敏：密码/口令/cookie/会话令牌一律替换（openconnect 的 HTTP 交互里可能出现 DSID 等）
 redact() {
   sed -E 's/((pass(word|wd)?|cookie|DSID|DSFirstAccess|DSLastAccess|DSSignInURL|token|secret|authorization|SOCKS_PASS)[[:space:]]*[:=][[:space:]]*)[^[:space:];&]+/\1<redacted>/Ig'
+}
+# 进程参数打码（快照、附加参数的显示用）：URL 里的 用户:密码@，以及 openconnect 直接带凭据的参数
+_redact_args() {
+  sed -E 's#://[^/[:space:]]*@#://<redacted>@#g; s/(--(token-secret|cookie|passwd|password|key-password|form-entry|proxy-user))([= ]+)[^[:space:]]+/\1\3<redacted>/g'
+}
+# 配置变更事件：带凭据的键只记「已修改」，其余记旧值和新值。$1=键 $2=旧值 $3=新值
+_cfg_ev() {
+  case "$1" in
+    SOCKS_USER|SOCKS_PASS|SOCKS_AUTH|OC_EXTRA|EXTRA_PROBE_URL|NOTIFY_CMD) ev "CONFIG $1 已修改" ;;
+    *) ev "CONFIG $1: $2 -> $3" ;;
+  esac
 }
 
 # --- ocm 快捷命令 ---
@@ -347,21 +359,29 @@ _wait_pid_gone() {
 _PUB_PROVIDERS4=("https://api.ipify.org" "https://ifconfig.me/ip" "https://ip.p3terx.com")
 # IPv6 通常不可用，失败要快：候选少、超时短，避免状态区卡十几秒。
 _PUB_PROVIDERS6=("https://api64.ipify.org" "https://ifconfig.me/ip")
-# $1=-4/-6；$2=可选 socks5h 代理。成功打印地址并返回 0，全部失败返回 1。
+# $1=-4/-6；$2=可选 SOCKS5 代理（地址:端口），$3 $4=代理的用户名、密码。成功打印地址并返回 0，全部失败返回 1。
 _pub_ip() {
-  local fam="$1" proxy="${2:-}" url out
+  local fam="$1" at="${2:-}" url out
   local list=("${_PUB_PROVIDERS4[@]}")
   local tmo=(-s -A "Mozilla/5.0" --connect-timeout 4 --max-time 8)
   if [ "$fam" = "-6" ]; then
     list=("${_PUB_PROVIDERS6[@]}")
     tmo=(-s -A "Mozilla/5.0" --connect-timeout 3 --max-time 5)
   fi
-  [ -n "$proxy" ] && tmo=(-s -A "Mozilla/5.0" --connect-timeout 6 --max-time 12 -x "$proxy")
+  [ -n "$at" ] && tmo=(-s -A "Mozilla/5.0" --connect-timeout 6 --max-time 12)
   for url in "${list[@]}"; do
-    out=$("$CURL_CMD" "$fam" "${tmo[@]}" "$url" 2>/dev/null | head -n1 | tr -d '\r\n[:space:]')
+    out=$(_curl_socks "$at" "${3:-}" "${4:-}" "$fam" "${tmo[@]}" "$url" 2>/dev/null | head -n1 | tr -d '\r\n[:space:]')
     [ -n "$out" ] && { echo "$out"; return 0; }
   done
   return 1
+}
+# 经 SOCKS5 执行 curl：代理地址和密码从标准输入（-K -）给，不进进程参数。$1=地址:端口（空=直连）$2=用户 $3=密码，其余原样给 curl
+_curl_socks() {
+  local at="$1" u="$2" p="$3"; shift 3
+  [ -n "$at" ] || { "$CURL_CMD" "$@"; return; }
+  # curl 会对代理 URL 里的用户名密码做一次解码，所以先编码
+  if [ -n "$u" ]; then u="$(_pct_enc "$u"):$(_pct_enc "$p")@"; fi
+  printf 'proxy = "socks5h://%s%s"\n' "$u" "$at" | "$CURL_CMD" -K - "$@"
 }
 
 # 判断 netns 模式的 VPN 是否真的可用——判据是"netns 内的实际出口 ≠ 本机出口"，
@@ -815,7 +835,7 @@ cfg_label() {
   case "$k" in
     SOCKS_AUTH) if [ -n "${CFG[SOCKS_USER]:-}" ]; then echo "${CFG[SOCKS_USER]}:****"; else echo "无"; fi; return;;
     ACCOUNT) echo "${v}) $(account_field "$v" 1 2>/dev/null || echo '?')"; return;;
-    OC_EXTRA|EXTRA_PROBE_URL) echo "${v:-（空）}"; return;;
+    OC_EXTRA|EXTRA_PROBE_URL) printf '%s\n' "${v:-（空）}" | _redact_args; return;;
     FALLBACK_PROXY) if [ -z "$v" ] || [ "$v" = auto ]; then echo "自动（按顺序选第一个能连上的）"; else echo "固定：$v"; fi; return;;
     SESSION_RESTART) local _s; _s=$(_dur_to_s "$v" 2>/dev/null) || _s=""
       if [ -z "$_s" ]; then echo "${v}（格式无效，视为关）"; elif [ "$_s" = 0 ]; then echo "关"; else echo "会话满 $(fmt_dur "$_s") 主动重连（${v}）"; fi; return;;
@@ -995,11 +1015,22 @@ _proxy_ip() {
   printf '%s' "$ip"
 }
 _tcp_probe() { timeout 3 bash -c ">/dev/tcp/$1/$2" 2>/dev/null; }
+# YAML 单引号字符串：密码里的任何字符都按原样生效
+_yaml_q() { local q="'"; printf "'%s'" "${1//$q/$q$q}"; }
+# 已装的 gost 是不是 v3（v2 不认配置文件的写法）
+_gost_v3() { gost -V 2>&1 | _gq -E 'gost v?3\.'; }
+# 主代理的 gost v3 配置。用文件而不是 -L：密码不进进程参数，也不经 URL 解码。$1=监听（地址:端口）$2=输出文件
+_main_gen_yaml() {
+  ( umask 077
+    { printf 'services:\n- name: ocm\n  addr: "%s"\n  handler:\n    type: socks5\n' "$1"
+      if [ -n "${CFG[SOCKS_USER]:-}" ]; then printf '    auth:\n      username: %s\n      password: %s\n' "$(_yaml_q "${CFG[SOCKS_USER]}")" "$(_yaml_q "${CFG[SOCKS_PASS]}")"; fi
+      printf '  listener:\n    type: tcp\n'
+    } > "$2" )
+}
 # 生成 gost 配置：$1=URL $2=原地址 $3=实际 IP $4=代理端口 $5=监听（地址:端口）$6=监听是否带 SOCKS5 认证 $7=输出文件
 _proxy_gen_yaml() {
   local url="$1" host="$2" ip="$3" port="$4" listen="$5" auth="$6" out="$7" gl tmp
   gl="socks5://${listen}"
-  [ "$auth" = 1 ] && [ -n "${CFG[SOCKS_USER]:-}" ] && gl="socks5://${CFG[SOCKS_USER]}:${CFG[SOCKS_PASS]}@${listen}"
   tmp=$(umask 077; mktemp "${out}.XXXXXX") || return 1
   # gost -O 只打印解析后的配置就退出、不监听；URL（含密码）只在这一瞬间出现在 root 进程的参数里
   if ! timeout 10 gost -L "$gl" -F "$url" -O yaml > "$tmp" 2>/dev/null || ! grep -q '^chains:' "$tmp"; then rm -f "$tmp"; return 1; fi
@@ -1010,6 +1041,11 @@ _proxy_gen_yaml() {
         c && !n && (i=index($0, from)) { $0=substr($0,1,i-1) to substr($0,i+length(from)); n=1 }
         {print} END{exit !n}' "$tmp" > "$tmp.2" ) || { rm -f "$tmp" "$tmp.2"; return 1; }
     mv -f "$tmp.2" "$tmp"
+  fi
+  # 监听端的认证直接写进配置：密码不经过进程参数，也不做 URL 解码
+  if [ "$auth" = 1 ] && [ -n "${CFG[SOCKS_USER]:-}" ]; then
+    ( umask 077; { sed '/^ *type: socks5$/q' "$tmp"; printf '      auth:\n        username: %s\n        password: %s\n' "$(_yaml_q "${CFG[SOCKS_USER]}")" "$(_yaml_q "${CFG[SOCKS_PASS]}")"; sed '1,/^ *type: socks5$/d' "$tmp"; } > "$tmp.3" ) || { rm -f "$tmp" "$tmp.3"; return 1; }
+    mv -f "$tmp.3" "$tmp"
   fi
   chmod 600 "$tmp"; mv -f "$tmp" "$out"
 }
@@ -1411,7 +1447,7 @@ _teardown_session() {
   # cleanup_netns 在还原之后删。否则一旦出现"netns 会话被 kill -9 → 用户改用 default
   # 模式 → 这次 stop 走 default 分支（不调 cleanup_netns）"这种跨模式序列，记录会被删掉
   # 而 ip_forward 已经变成 1，就再也没有还原依据了。
-  rm -f "$PID_FILE" "$STATE_FILE" "$GOST_PID_FILE" "$SOCAT_PID_FILE" "$SOCAT_PID_FILE_V6" "$FB_GOST_PID_FILE" "$FB_STATE_FILE" "$FB_YAML"; log "所有临时文件已清理，操作完成。"
+  rm -f "$PID_FILE" "$STATE_FILE" "$GOST_PID_FILE" "$SOCAT_PID_FILE" "$SOCAT_PID_FILE_V6" "$FB_GOST_PID_FILE" "$FB_STATE_FILE" "$FB_YAML" "$MAIN_YAML"; log "所有临时文件已清理，操作完成。"
 }
 
 # ============================================================================
@@ -1599,15 +1635,20 @@ sup_write_state() {
 
 # netns 里的 SOCKS5（gost）+ 宿主转发：首次隧道就绪后启动，之后重连期间保持不动
 sup_start_proxy() {
-  local port="${CFG[SOCKS_PORT]}" gl="socks5://${VETH_NS_IP}:${CFG[SOCKS_PORT]}" _r
-  [ -n "${CFG[SOCKS_USER]}" ] && gl="socks5://${CFG[SOCKS_USER]}:${CFG[SOCKS_PASS]}@${VETH_NS_IP}:${port}"
+  local port="${CFG[SOCKS_PORT]}" _r
+  local -a garg=(-C "$MAIN_YAML")
+  if _gost_v3; then _main_gen_yaml "${VETH_NS_IP}:${port}" "$MAIN_YAML" || { sup_log "写不了 gost 配置：$MAIN_YAML"; return 1; }
+  elif [ -n "${CFG[SOCKS_USER]}" ]; then
+    garg=("-L=socks5://$(_pct_enc "${CFG[SOCKS_USER]}"):$(_pct_enc "${CFG[SOCKS_PASS]}")@${VETH_NS_IP}:${port}")
+    [ -n "${GOST_OLD_NOTED:-}" ] || sup_log "gost 版本较旧，SOCKS 密码会出现在进程参数里，建议升级到 v3。"; GOST_OLD_NOTED=1
+  else garg=("-L=socks5://${VETH_NS_IP}:${port}"); fi
   # 只监听 veth 地址：宿主转发（socat / iptables）都连这里。不写地址会连 tun0 也监听，而 tun0 的地址是
   # VPN 分配的公网地址——外部经 VPN 网关就能直连，变成无认证的开放代理（v8.1.0 及以前的实测问题）。
-  "$IP_CMD" netns exec "$NETNS_NAME" gost -L="$gl" >/dev/null 2>&1 &
+  "$IP_CMD" netns exec "$NETNS_NAME" gost "${garg[@]}" >/dev/null 2>&1 &
   # 保险：再拒绝从隧道网卡进来的这个端口（IPv4/IPv6）；规则随 netns 删除而消失
   for _r in iptables ip6tables; do "$IP_CMD" netns exec "$NETNS_NAME" "$_r" -w -C INPUT -i tun+ -p tcp --dport "$port" -j DROP 2>/dev/null || "$IP_CMD" netns exec "$NETNS_NAME" "$_r" -w -I INPUT 1 -i tun+ -p tcp --dport "$port" -j DROP 2>/dev/null || true; done
   GOST_PID=$!; echo "$GOST_PID" > "$GOST_PID_FILE"
-  sleep 1; kill -0 "$GOST_PID" 2>/dev/null || { sup_log "gost 在 netns 中启动失败"; return 1; }
+  sleep 1; rm -f "$MAIN_YAML"; kill -0 "$GOST_PID" 2>/dev/null || { sup_log "gost 在 netns 中启动失败"; return 1; }
   if [ -z "${_FWD_DESC:-}" ]; then
     _FWD_DESC=""; _FWD_STATE=""
     _fwd_setup "${CFG[FORWARDER]}" "$port" "${CFG[LISTEN]}" >/dev/null || { sup_log "端口转发（${CFG[FORWARDER]}）配置失败"; return 1; }
@@ -1984,7 +2025,7 @@ show_summary() {
   printf '    %-14s %s\n' "${SET_TITLE[AUTO_RECONNECT]}" "$(cfg_label AUTO_RECONNECT)"
   printf '    %-14s %s\n' "${SET_TITLE[SESSION_RESTART]}" "$(cfg_label SESSION_RESTART)"
   [ "${CFG[MTU]}" != auto ] && printf '    %-14s %s\n' "MTU" "${CFG[MTU]}"
-  [ -n "${CFG[OC_EXTRA]}" ] && printf '    %-14s %s\n' "附加参数" "${CFG[OC_EXTRA]}"
+  [ -n "$(cfg_label OC_EXTRA)" ] && printf '    %-14s %s\n' "附加参数" "$(cfg_label OC_EXTRA)"
   return 0
 }
 
@@ -2098,13 +2139,12 @@ start_follow() {
 }
 
 start_result() {
-  local proxy code eg
+  local code eg su="" sp=""
   case "${CFG[MODE]}" in
     netns|ocproxy)
-      proxy="socks5h://127.0.0.1:${CFG[SOCKS_PORT]}"
-      [ "${CFG[MODE]}" = netns ] && [ -n "${CFG[SOCKS_USER]}" ] && proxy="socks5h://${CFG[SOCKS_USER]}:${CFG[SOCKS_PASS]}@127.0.0.1:${CFG[SOCKS_PORT]}"
-      code=$("$CURL_CMD" -s -o /dev/null -w '%{http_code}' --max-time 10 -x "$proxy" http://www.gstatic.com/generate_204 2>/dev/null || true)
-      eg=$(_pub_ip -4 "$proxy" 2>/dev/null || echo "查询失败")
+      if [ "${CFG[MODE]}" = netns ]; then su=${CFG[SOCKS_USER]}; sp=${CFG[SOCKS_PASS]}; fi
+      code=$(_curl_socks "127.0.0.1:${CFG[SOCKS_PORT]}" "$su" "$sp" -s -o /dev/null -w '%{http_code}' --max-time 10 http://www.gstatic.com/generate_204 2>/dev/null || true)
+      eg=$(_pub_ip -4 "127.0.0.1:${CFG[SOCKS_PORT]}" "$su" "$sp" 2>/dev/null || echo "查询失败")
       log "VPN 已连接：SOCKS5 ${CFG[LISTEN]}:${CFG[SOCKS_PORT]}  探针 ${code:-无}  VPN 出口 ${eg}"
       [ "${CFG[LISTEN]}" = 127.0.0.1 ] && log_info "从自己电脑使用：ssh -N -L ${CFG[SOCKS_PORT]}:127.0.0.1:${CFG[SOCKS_PORT]} <你的VPS>，再把浏览器代理设为 SOCKS5 127.0.0.1:${CFG[SOCKS_PORT]}"
       ;;
@@ -2366,14 +2406,13 @@ sample() {
   local proxy=""
   if [ -n "$ST_PORT" ]; then
     S_LISTEN=$(ss -Hlnt "sport = :$ST_PORT" 2>/dev/null | wc -l)
-    local auth=""; [ -n "$ST_USER" ] && auth="${ST_USER}:${ST_PASS}@"
-    proxy="socks5h://${auth}127.0.0.1:${ST_PORT}"
+    proxy="127.0.0.1:${ST_PORT}"
     local out
-    out=$(curl -s -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 5 --max-time 10 -x "$proxy" "$PROBE_URL" 2>/dev/null)
+    out=$(_curl_socks "$proxy" "$ST_USER" "$ST_PASS" -s -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 5 --max-time 10 "$PROBE_URL" 2>/dev/null)
     S_SOCKS=${out%% *}; S_SOCKS=${S_SOCKS:-000}
     S_SOCKSMS=$(awk -v t="${out##* }" 'BEGIN{printf "%d", t*1000}')
     if [ -n "$EXTRA_PROBE_URL" ]; then
-      S_XPROBE=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 12 -x "$proxy" "$EXTRA_PROBE_URL" 2>/dev/null); S_XPROBE=${S_XPROBE:-000}
+      S_XPROBE=$(_curl_socks "$proxy" "$ST_USER" "$ST_PASS" -s -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 12 "$EXTRA_PROBE_URL" 2>/dev/null); S_XPROBE=${S_XPROBE:-000}
     fi
   fi
 
@@ -2422,7 +2461,7 @@ sample() {
       [ -z "$h" ] && h=$(curl -4 -s --max-time 6 https://ifconfig.me/ip 2>/dev/null || true)
       if [[ "$h" =~ ^[0-9.]+$ ]]; then HOST_EG=$h; HOST_EG_AT=$S_E; fi
     fi
-    S_EG=$(curl -4 -s --connect-timeout 5 --max-time 10 -x "$proxy" https://api.ipify.org 2>/dev/null || true)
+    S_EG=$(_curl_socks "$proxy" "$ST_USER" "$ST_PASS" -4 -s --connect-timeout 5 --max-time 10 https://api.ipify.org 2>/dev/null || true)
     [[ "$S_EG" =~ ^[0-9.]+$ ]] || S_EG="FAIL"
     if [ "$S_EG" != FAIL ]; then
       LAST_SOCKS_EG=$S_EG
@@ -2517,14 +2556,14 @@ snapshot() { # 标签
     ping -n -c 3 -w 4 1.1.1.1 2>&1 | tail -n 2
     timeout 6 ip netns exec "$NETNS_NAME" ping -n -c 3 -w 4 "$TUN_PING_TARGET" 2>&1 | tail -n 2
     timeout 6 ip netns exec "$NETNS_NAME" getent ahostsv4 www.gstatic.com 2>&1 | head -n 2
-    [ -n "${ST_PORT:-}" ] && curl -s -o /dev/null -w "socks probe: code=%{http_code} total=%{time_total}s\n" --max-time 10 -x "socks5h://127.0.0.1:${ST_PORT}" "$PROBE_URL" 2>&1
+    [ -n "${ST_PORT:-}" ] && _curl_socks "127.0.0.1:${ST_PORT}" "$ST_USER" "$ST_PASS" -s -o /dev/null -w "socks probe: code=%{http_code} total=%{time_total}s\n" --max-time 10 "$PROBE_URL" 2>&1
     sec "内存 / OOM / 内核消息（最近 30 分钟）"
     free -m; ps -eo pid,rss,comm --sort=-rss | head -n 8
     timeout 10 journalctl -k --since "-30min" --no-pager -o short-iso 2>/dev/null | tail -n 60
     sec "系统 warning 以上日志（最近 15 分钟）"
     timeout 15 journalctl -p warning --since "-15min" --no-pager -o short-iso 2>/dev/null | grep -vE 'ocm-sentinel' | tail -n 60 | redact
     sec "TCP 计数（宿主）"; nstat -asz 2>/dev/null | grep -E 'TcpRetransSegs|TCPTimeouts|TCPAbortOn|TcpExtListenDrops' 
-  } > "$f" 2>&1
+  } 2>&1 | _redact_args > "$f"
   chmod 640 "$f" 2>/dev/null || true
   ls -1 "$INC_DIR"/*.txt 2>/dev/null | sort | head -n -"$KEEP_INCIDENTS" | xargs -r rm -f
   printf '%s' "$f"
@@ -2942,7 +2981,7 @@ settings_edit_item() {
       fi
       CFG[SOCKS_USER]=$u; CFG[SOCKS_PASS]=$p
       if [ "$target" = ovr ]; then OVR[SOCKS_USER]=$u; OVR[SOCKS_PASS]=$p
-      else settings_save; unset 'OVR[SOCKS_USER]' 'OVR[SOCKS_PASS]'; ev "CONFIG SOCKS_AUTH -> ${u:+on(user=$u)}${u:-off}"; fi
+      else settings_save; unset 'OVR[SOCKS_USER]' 'OVR[SOCKS_PASS]'; _cfg_ev SOCKS_AUTH; fi
       log "已设置：$(cfg_label SOCKS_AUTH)"; _settings_restart_note "$k" "$target"; _pause; return 0 ;;
   esac
   settings_validate "$k" "$v" || { _pause; return 0; }
@@ -2950,7 +2989,7 @@ settings_edit_item() {
   if [ "$target" = ovr ]; then
     OVR[$k]=$v; log "本次使用：$(cfg_label "$k")"
   else
-    settings_save; unset "OVR[$k]"; ev "CONFIG $k: ${old} -> ${v}"; log "已保存：$(cfg_label "$k")"
+    settings_save; unset "OVR[$k]"; _cfg_ev "$k" "$old" "$v"; log "已保存：$(cfg_label "$k")"
     case "$k" in WATCH|AUTOSTART) apply_service_prefs ;; esac
   fi
   _settings_restart_note "$k" "$target"
@@ -3236,7 +3275,7 @@ cmd_config() {
     list)
       for k in "${SET_KEYS[@]}"; do
         [ "$k" = SOCKS_AUTH ] && { printf '%-18s = %s\n' "SOCKS_USER" "${CFG[SOCKS_USER]}"; printf '%-18s = %s\n' "SOCKS_PASS" "$( [ -n "${CFG[SOCKS_PASS]}" ] && echo '****')"; continue; }
-        printf '%-18s = %-24s # %s：%s\n' "$k" "${CFG[$k]}" "${SET_TITLE[$k]}" "$(cfg_label "$k")"
+        printf '%-18s = %-24s # %s：%s\n' "$k" "$(if [ "$k" = OC_EXTRA ] || [ "$k" = EXTRA_PROBE_URL ]; then printf '%s' "${CFG[$k]}" | _redact_args; else printf '%s' "${CFG[$k]}"; fi)" "${SET_TITLE[$k]}" "$(cfg_label "$k")"
         [ "${2:-}" = -v ] && _set_help "$k" | sed 's/^/      /'
       done; return 0 ;;
     get) [ -n "${2:-}" ] && _is_cfg_key "$2" || { log_err "未知设置项：${2:-}"; return 2; }; printf '%s\n' "${CFG[$2]}" ;;
@@ -3245,7 +3284,7 @@ cmd_config() {
          local v="$3"; [ "$2" = ACCOUNT ] && { v=$(account_resolve "$3") || { log_err "找不到账户：$3"; return 2; }; }
          settings_validate "$2" "$v" || return 2
          local old=${CFG[$2]}; CFG[$2]=$v; settings_save
-         if [ "$2" = SOCKS_PASS ]; then ev "CONFIG SOCKS_PASS changed"; else ev "CONFIG $2: $old -> $v"; fi
+         _cfg_ev "$2" "$old" "$v"
          log "$2 = $( [ "$2" = SOCKS_PASS ] && echo '****' || cfg_label "$2")"
          case "$2" in WATCH|AUTOSTART) apply_service_prefs ;; esac
          case "$SET_NEEDS_RESTART" in *" $2 "*) svc_active && log_warn "VPN 正在运行：重启后生效（ocm restart）。";; esac

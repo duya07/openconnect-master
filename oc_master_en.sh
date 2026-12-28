@@ -43,6 +43,7 @@ PLANNED_REQ="${RUN_DIR}/planned-restart" # planned restart started by the superv
 FB_STATE_FILE="${RUN_DIR}/fallback"          # exists while falling back: start-time IP:port display-name
 FB_GOST_PID_FILE="${RUN_DIR}/fallback-gost.pid"
 FB_YAML="${RUN_DIR}/fallback-gost.yaml"      # config of the fallback gost (600, contains proxy passwords; deleted as soon as gost has started)
+MAIN_YAML="${RUN_DIR}/main-gost.yaml"        # config of the main gost (600, contains the SOCKS5 password; deleted once gost has started)
 SESSION_LOG="${RUN_DIR}/oc-session.log"  # output of the current openconnect run (used to classify the exit reason)
 LOG_DIR="/var/log/oc-master"
 EVENTS="${LOG_DIR}/events.log"
@@ -106,6 +107,17 @@ fmt_dur() { # seconds -> 1d02h03m / 1h02m03s / 2m03s / 5s
 # Redaction: passwords/passphrases/cookies/session tokens are always replaced (openconnect HTTP exchanges may contain DSID etc.)
 redact() {
   sed -E 's/((pass(word|wd)?|cookie|DSID|DSFirstAccess|DSLastAccess|DSSignInURL|token|secret|authorization|SOCKS_PASS)[[:space:]]*[:=][[:space:]]*)[^[:space:];&]+/\1<redacted>/Ig'
+}
+# Mask process arguments (snapshots, display of extra args): user:pass@ in URLs, and openconnect options that carry credentials
+_redact_args() {
+  sed -E 's#://[^/[:space:]]*@#://<redacted>@#g; s/(--(token-secret|cookie|passwd|password|key-password|form-entry|proxy-user))([= ]+)[^[:space:]]+/\1\3<redacted>/g'
+}
+# Config-change event: keys that may carry credentials only say "changed", others log old and new values. $1=key $2=old $3=new
+_cfg_ev() {
+  case "$1" in
+    SOCKS_USER|SOCKS_PASS|SOCKS_AUTH|OC_EXTRA|EXTRA_PROBE_URL|NOTIFY_CMD) ev "CONFIG $1 changed" ;;
+    *) ev "CONFIG $1: $2 -> $3" ;;
+  esac
 }
 
 # --- ocm shortcut command ---
@@ -347,21 +359,29 @@ _wait_pid_gone() {
 _PUB_PROVIDERS4=("https://api.ipify.org" "https://ifconfig.me/ip" "https://ip.p3terx.com")
 # IPv6 is usually unavailable, so fail fast: few candidates, short timeouts, so the status area does not hang for ten-plus seconds.
 _PUB_PROVIDERS6=("https://api64.ipify.org" "https://ifconfig.me/ip")
-# $1=-4/-6; $2=optional socks5h proxy. On success prints the address and returns 0; returns 1 if all fail.
+# $1=-4/-6; $2=optional SOCKS5 proxy (address:port), $3 $4=its username and password. Prints the address and returns 0 on success, 1 if all fail.
 _pub_ip() {
-  local fam="$1" proxy="${2:-}" url out
+  local fam="$1" at="${2:-}" url out
   local list=("${_PUB_PROVIDERS4[@]}")
   local tmo=(-s -A "Mozilla/5.0" --connect-timeout 4 --max-time 8)
   if [ "$fam" = "-6" ]; then
     list=("${_PUB_PROVIDERS6[@]}")
     tmo=(-s -A "Mozilla/5.0" --connect-timeout 3 --max-time 5)
   fi
-  [ -n "$proxy" ] && tmo=(-s -A "Mozilla/5.0" --connect-timeout 6 --max-time 12 -x "$proxy")
+  [ -n "$at" ] && tmo=(-s -A "Mozilla/5.0" --connect-timeout 6 --max-time 12)
   for url in "${list[@]}"; do
-    out=$("$CURL_CMD" "$fam" "${tmo[@]}" "$url" 2>/dev/null | head -n1 | tr -d '\r\n[:space:]')
+    out=$(_curl_socks "$at" "${3:-}" "${4:-}" "$fam" "${tmo[@]}" "$url" 2>/dev/null | head -n1 | tr -d '\r\n[:space:]')
     [ -n "$out" ] && { echo "$out"; return 0; }
   done
   return 1
+}
+# Run curl through SOCKS5: proxy address and password go in via stdin (-K -), never as process arguments. $1=address:port (empty = direct) $2=user $3=password, the rest is passed to curl
+_curl_socks() {
+  local at="$1" u="$2" p="$3"; shift 3
+  [ -n "$at" ] || { "$CURL_CMD" "$@"; return; }
+  # curl decodes the credentials in a proxy URL once, so encode them first
+  if [ -n "$u" ]; then u="$(_pct_enc "$u"):$(_pct_enc "$p")@"; fi
+  printf 'proxy = "socks5h://%s%s"\n' "$u" "$at" | "$CURL_CMD" -K - "$@"
 }
 
 # Decide whether the netns-mode VPN actually works - the criterion is "the real egress inside netns != the host's egress",
@@ -815,7 +835,7 @@ cfg_label() {
   case "$k" in
     SOCKS_AUTH) if [ -n "${CFG[SOCKS_USER]:-}" ]; then echo "${CFG[SOCKS_USER]}:****"; else echo "none"; fi; return;;
     ACCOUNT) echo "${v}) $(account_field "$v" 1 2>/dev/null || echo '?')"; return;;
-    OC_EXTRA|EXTRA_PROBE_URL) echo "${v:-(empty)}"; return;;
+    OC_EXTRA|EXTRA_PROBE_URL) printf '%s\n' "${v:-(empty)}" | _redact_args; return;;
     FALLBACK_PROXY) if [ -z "$v" ] || [ "$v" = auto ]; then echo "Auto (first reachable one in list order)"; else echo "Fixed: $v"; fi; return;;
     SESSION_RESTART) local _s; _s=$(_dur_to_s "$v" 2>/dev/null) || _s=""
       if [ -z "$_s" ]; then echo "${v} (invalid format, treated as off)"; elif [ "$_s" = 0 ]; then echo "Off"; else echo "Reconnect when the session reaches $(fmt_dur "$_s") (${v})"; fi; return;;
@@ -995,11 +1015,22 @@ _proxy_ip() {
   printf '%s' "$ip"
 }
 _tcp_probe() { timeout 3 bash -c ">/dev/tcp/$1/$2" 2>/dev/null; }
+# YAML single-quoted string: every character of the password is taken literally
+_yaml_q() { local q="'"; printf "'%s'" "${1//$q/$q$q}"; }
+# Is the installed gost v3? (v2 does not understand this config format)
+_gost_v3() { gost -V 2>&1 | _gq -E 'gost v?3\.'; }
+# gost v3 config of the main proxy. A file instead of -L: the password stays out of the process arguments and is not URL-decoded. $1=listen (address:port) $2=output file
+_main_gen_yaml() {
+  ( umask 077
+    { printf 'services:\n- name: ocm\n  addr: "%s"\n  handler:\n    type: socks5\n' "$1"
+      if [ -n "${CFG[SOCKS_USER]:-}" ]; then printf '    auth:\n      username: %s\n      password: %s\n' "$(_yaml_q "${CFG[SOCKS_USER]}")" "$(_yaml_q "${CFG[SOCKS_PASS]}")"; fi
+      printf '  listener:\n    type: tcp\n'
+    } > "$2" )
+}
 # Generate the gost config: $1=URL $2=original address $3=actual IP $4=proxy port $5=listen (addr:port) $6=whether the listener uses SOCKS5 auth $7=output file
 _proxy_gen_yaml() {
   local url="$1" host="$2" ip="$3" port="$4" listen="$5" auth="$6" out="$7" gl tmp
   gl="socks5://${listen}"
-  [ "$auth" = 1 ] && [ -n "${CFG[SOCKS_USER]:-}" ] && gl="socks5://${CFG[SOCKS_USER]}:${CFG[SOCKS_PASS]}@${listen}"
   tmp=$(umask 077; mktemp "${out}.XXXXXX") || return 1
   # gost -O only prints the parsed config and exits without listening; the URL (with password) appears in a root process's arguments only for this instant
   if ! timeout 10 gost -L "$gl" -F "$url" -O yaml > "$tmp" 2>/dev/null || ! grep -q '^chains:' "$tmp"; then rm -f "$tmp"; return 1; fi
@@ -1010,6 +1041,11 @@ _proxy_gen_yaml() {
         c && !n && (i=index($0, from)) { $0=substr($0,1,i-1) to substr($0,i+length(from)); n=1 }
         {print} END{exit !n}' "$tmp" > "$tmp.2" ) || { rm -f "$tmp" "$tmp.2"; return 1; }
     mv -f "$tmp.2" "$tmp"
+  fi
+  # The listener's credentials go straight into the config: not via process arguments, not URL-decoded
+  if [ "$auth" = 1 ] && [ -n "${CFG[SOCKS_USER]:-}" ]; then
+    ( umask 077; { sed '/^ *type: socks5$/q' "$tmp"; printf '      auth:\n        username: %s\n        password: %s\n' "$(_yaml_q "${CFG[SOCKS_USER]}")" "$(_yaml_q "${CFG[SOCKS_PASS]}")"; sed '1,/^ *type: socks5$/d' "$tmp"; } > "$tmp.3" ) || { rm -f "$tmp" "$tmp.3"; return 1; }
+    mv -f "$tmp.3" "$tmp"
   fi
   chmod 600 "$tmp"; mv -f "$tmp" "$out"
 }
@@ -1411,7 +1447,7 @@ _teardown_session() {
   # removed by cleanup_netns after restoring. Otherwise, with a cross-mode sequence like "netns session kill -9'd -> user switches to default
   # mode -> this stop takes the default branch (no cleanup_netns call)", the record would be deleted
   # while ip_forward is already 1, leaving no basis for restoring it.
-  rm -f "$PID_FILE" "$STATE_FILE" "$GOST_PID_FILE" "$SOCAT_PID_FILE" "$SOCAT_PID_FILE_V6" "$FB_GOST_PID_FILE" "$FB_STATE_FILE" "$FB_YAML"; log "All temporary files cleaned up, operation complete."
+  rm -f "$PID_FILE" "$STATE_FILE" "$GOST_PID_FILE" "$SOCAT_PID_FILE" "$SOCAT_PID_FILE_V6" "$FB_GOST_PID_FILE" "$FB_STATE_FILE" "$FB_YAML" "$MAIN_YAML"; log "All temporary files cleaned up, operation complete."
 }
 
 # ============================================================================
@@ -1599,15 +1635,20 @@ sup_write_state() {
 
 # SOCKS5 inside netns (gost) + host forwarding: started once the tunnel first comes up, then left untouched during reconnects
 sup_start_proxy() {
-  local port="${CFG[SOCKS_PORT]}" gl="socks5://${VETH_NS_IP}:${CFG[SOCKS_PORT]}" _r
-  [ -n "${CFG[SOCKS_USER]}" ] && gl="socks5://${CFG[SOCKS_USER]}:${CFG[SOCKS_PASS]}@${VETH_NS_IP}:${port}"
+  local port="${CFG[SOCKS_PORT]}" _r
+  local -a garg=(-C "$MAIN_YAML")
+  if _gost_v3; then _main_gen_yaml "${VETH_NS_IP}:${port}" "$MAIN_YAML" || { sup_log "Cannot write the gost config: $MAIN_YAML"; return 1; }
+  elif [ -n "${CFG[SOCKS_USER]}" ]; then
+    garg=("-L=socks5://$(_pct_enc "${CFG[SOCKS_USER]}"):$(_pct_enc "${CFG[SOCKS_PASS]}")@${VETH_NS_IP}:${port}")
+    [ -n "${GOST_OLD_NOTED:-}" ] || sup_log "This gost is an old version: the SOCKS password will show up in the process arguments. Upgrading to v3 is recommended."; GOST_OLD_NOTED=1
+  else garg=("-L=socks5://${VETH_NS_IP}:${port}"); fi
   # Listen on the veth address only: host forwarding (socat / iptables) connects here. Without an address gost also
   # listens on tun0, whose address is the public one assigned by the VPN, so outsiders could reach it through the VPN gateway as an open proxy (seen up to v8.1.0).
-  "$IP_CMD" netns exec "$NETNS_NAME" gost -L="$gl" >/dev/null 2>&1 &
+  "$IP_CMD" netns exec "$NETNS_NAME" gost "${garg[@]}" >/dev/null 2>&1 &
   # Belt and braces: also drop this port when it arrives on the tunnel interface (IPv4/IPv6); the rule goes away with the netns
   for _r in iptables ip6tables; do "$IP_CMD" netns exec "$NETNS_NAME" "$_r" -w -C INPUT -i tun+ -p tcp --dport "$port" -j DROP 2>/dev/null || "$IP_CMD" netns exec "$NETNS_NAME" "$_r" -w -I INPUT 1 -i tun+ -p tcp --dport "$port" -j DROP 2>/dev/null || true; done
   GOST_PID=$!; echo "$GOST_PID" > "$GOST_PID_FILE"
-  sleep 1; kill -0 "$GOST_PID" 2>/dev/null || { sup_log "gost failed to start in netns"; return 1; }
+  sleep 1; rm -f "$MAIN_YAML"; kill -0 "$GOST_PID" 2>/dev/null || { sup_log "gost failed to start in netns"; return 1; }
   if [ -z "${_FWD_DESC:-}" ]; then
     _FWD_DESC=""; _FWD_STATE=""
     _fwd_setup "${CFG[FORWARDER]}" "$port" "${CFG[LISTEN]}" >/dev/null || { sup_log "Port forwarding (${CFG[FORWARDER]}) setup failed"; return 1; }
@@ -1984,7 +2025,7 @@ show_summary() {
   printf '    %-14s %s\n' "${SET_TITLE[AUTO_RECONNECT]}" "$(cfg_label AUTO_RECONNECT)"
   printf '    %-14s %s\n' "${SET_TITLE[SESSION_RESTART]}" "$(cfg_label SESSION_RESTART)"
   [ "${CFG[MTU]}" != auto ] && printf '    %-14s %s\n' "MTU" "${CFG[MTU]}"
-  [ -n "${CFG[OC_EXTRA]}" ] && printf '    %-14s %s\n' "Extra args" "${CFG[OC_EXTRA]}"
+  [ -n "$(cfg_label OC_EXTRA)" ] && printf '    %-14s %s\n' "Extra args" "$(cfg_label OC_EXTRA)"
   return 0
 }
 
@@ -2098,13 +2139,12 @@ start_follow() {
 }
 
 start_result() {
-  local proxy code eg
+  local code eg su="" sp=""
   case "${CFG[MODE]}" in
     netns|ocproxy)
-      proxy="socks5h://127.0.0.1:${CFG[SOCKS_PORT]}"
-      [ "${CFG[MODE]}" = netns ] && [ -n "${CFG[SOCKS_USER]}" ] && proxy="socks5h://${CFG[SOCKS_USER]}:${CFG[SOCKS_PASS]}@127.0.0.1:${CFG[SOCKS_PORT]}"
-      code=$("$CURL_CMD" -s -o /dev/null -w '%{http_code}' --max-time 10 -x "$proxy" http://www.gstatic.com/generate_204 2>/dev/null || true)
-      eg=$(_pub_ip -4 "$proxy" 2>/dev/null || echo "lookup failed")
+      if [ "${CFG[MODE]}" = netns ]; then su=${CFG[SOCKS_USER]}; sp=${CFG[SOCKS_PASS]}; fi
+      code=$(_curl_socks "127.0.0.1:${CFG[SOCKS_PORT]}" "$su" "$sp" -s -o /dev/null -w '%{http_code}' --max-time 10 http://www.gstatic.com/generate_204 2>/dev/null || true)
+      eg=$(_pub_ip -4 "127.0.0.1:${CFG[SOCKS_PORT]}" "$su" "$sp" 2>/dev/null || echo "lookup failed")
       log "VPN connected: SOCKS5 ${CFG[LISTEN]}:${CFG[SOCKS_PORT]}  probe ${code:-none}  VPN egress ${eg}"
       [ "${CFG[LISTEN]}" = 127.0.0.1 ] && log_info "To use from your own computer: ssh -N -L ${CFG[SOCKS_PORT]}:127.0.0.1:${CFG[SOCKS_PORT]} <your-VPS>, then set the browser proxy to SOCKS5 127.0.0.1:${CFG[SOCKS_PORT]}"
       ;;
@@ -2366,14 +2406,13 @@ sample() {
   local proxy=""
   if [ -n "$ST_PORT" ]; then
     S_LISTEN=$(ss -Hlnt "sport = :$ST_PORT" 2>/dev/null | wc -l)
-    local auth=""; [ -n "$ST_USER" ] && auth="${ST_USER}:${ST_PASS}@"
-    proxy="socks5h://${auth}127.0.0.1:${ST_PORT}"
+    proxy="127.0.0.1:${ST_PORT}"
     local out
-    out=$(curl -s -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 5 --max-time 10 -x "$proxy" "$PROBE_URL" 2>/dev/null)
+    out=$(_curl_socks "$proxy" "$ST_USER" "$ST_PASS" -s -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 5 --max-time 10 "$PROBE_URL" 2>/dev/null)
     S_SOCKS=${out%% *}; S_SOCKS=${S_SOCKS:-000}
     S_SOCKSMS=$(awk -v t="${out##* }" 'BEGIN{printf "%d", t*1000}')
     if [ -n "$EXTRA_PROBE_URL" ]; then
-      S_XPROBE=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 12 -x "$proxy" "$EXTRA_PROBE_URL" 2>/dev/null); S_XPROBE=${S_XPROBE:-000}
+      S_XPROBE=$(_curl_socks "$proxy" "$ST_USER" "$ST_PASS" -s -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 12 "$EXTRA_PROBE_URL" 2>/dev/null); S_XPROBE=${S_XPROBE:-000}
     fi
   fi
 
@@ -2422,7 +2461,7 @@ sample() {
       [ -z "$h" ] && h=$(curl -4 -s --max-time 6 https://ifconfig.me/ip 2>/dev/null || true)
       if [[ "$h" =~ ^[0-9.]+$ ]]; then HOST_EG=$h; HOST_EG_AT=$S_E; fi
     fi
-    S_EG=$(curl -4 -s --connect-timeout 5 --max-time 10 -x "$proxy" https://api.ipify.org 2>/dev/null || true)
+    S_EG=$(_curl_socks "$proxy" "$ST_USER" "$ST_PASS" -4 -s --connect-timeout 5 --max-time 10 https://api.ipify.org 2>/dev/null || true)
     [[ "$S_EG" =~ ^[0-9.]+$ ]] || S_EG="FAIL"
     if [ "$S_EG" != FAIL ]; then
       LAST_SOCKS_EG=$S_EG
@@ -2517,14 +2556,14 @@ snapshot() { # tag
     ping -n -c 3 -w 4 1.1.1.1 2>&1 | tail -n 2
     timeout 6 ip netns exec "$NETNS_NAME" ping -n -c 3 -w 4 "$TUN_PING_TARGET" 2>&1 | tail -n 2
     timeout 6 ip netns exec "$NETNS_NAME" getent ahostsv4 www.gstatic.com 2>&1 | head -n 2
-    [ -n "${ST_PORT:-}" ] && curl -s -o /dev/null -w "socks probe: code=%{http_code} total=%{time_total}s\n" --max-time 10 -x "socks5h://127.0.0.1:${ST_PORT}" "$PROBE_URL" 2>&1
+    [ -n "${ST_PORT:-}" ] && _curl_socks "127.0.0.1:${ST_PORT}" "$ST_USER" "$ST_PASS" -s -o /dev/null -w "socks probe: code=%{http_code} total=%{time_total}s\n" --max-time 10 "$PROBE_URL" 2>&1
     sec "Memory / OOM / kernel messages (last 30 minutes)"
     free -m; ps -eo pid,rss,comm --sort=-rss | head -n 8
     timeout 10 journalctl -k --since "-30min" --no-pager -o short-iso 2>/dev/null | tail -n 60
     sec "System logs at warning and above (last 15 minutes)"
     timeout 15 journalctl -p warning --since "-15min" --no-pager -o short-iso 2>/dev/null | grep -vE 'ocm-sentinel' | tail -n 60 | redact
     sec "TCP counters (host)"; nstat -asz 2>/dev/null | grep -E 'TcpRetransSegs|TCPTimeouts|TCPAbortOn|TcpExtListenDrops' 
-  } > "$f" 2>&1
+  } 2>&1 | _redact_args > "$f"
   chmod 640 "$f" 2>/dev/null || true
   ls -1 "$INC_DIR"/*.txt 2>/dev/null | sort | head -n -"$KEEP_INCIDENTS" | xargs -r rm -f
   printf '%s' "$f"
@@ -2942,7 +2981,7 @@ settings_edit_item() {
       fi
       CFG[SOCKS_USER]=$u; CFG[SOCKS_PASS]=$p
       if [ "$target" = ovr ]; then OVR[SOCKS_USER]=$u; OVR[SOCKS_PASS]=$p
-      else settings_save; unset 'OVR[SOCKS_USER]' 'OVR[SOCKS_PASS]'; ev "CONFIG SOCKS_AUTH -> ${u:+on(user=$u)}${u:-off}"; fi
+      else settings_save; unset 'OVR[SOCKS_USER]' 'OVR[SOCKS_PASS]'; _cfg_ev SOCKS_AUTH; fi
       log "Set: $(cfg_label SOCKS_AUTH)"; _settings_restart_note "$k" "$target"; _pause; return 0 ;;
   esac
   settings_validate "$k" "$v" || { _pause; return 0; }
@@ -2950,7 +2989,7 @@ settings_edit_item() {
   if [ "$target" = ovr ]; then
     OVR[$k]=$v; log "This run uses: $(cfg_label "$k")"
   else
-    settings_save; unset "OVR[$k]"; ev "CONFIG $k: ${old} -> ${v}"; log "Saved: $(cfg_label "$k")"
+    settings_save; unset "OVR[$k]"; _cfg_ev "$k" "$old" "$v"; log "Saved: $(cfg_label "$k")"
     case "$k" in WATCH|AUTOSTART) apply_service_prefs ;; esac
   fi
   _settings_restart_note "$k" "$target"
@@ -3236,7 +3275,7 @@ cmd_config() {
     list)
       for k in "${SET_KEYS[@]}"; do
         [ "$k" = SOCKS_AUTH ] && { printf '%-18s = %s\n' "SOCKS_USER" "${CFG[SOCKS_USER]}"; printf '%-18s = %s\n' "SOCKS_PASS" "$( [ -n "${CFG[SOCKS_PASS]}" ] && echo '****')"; continue; }
-        printf '%-18s = %-24s # %s: %s\n' "$k" "${CFG[$k]}" "${SET_TITLE[$k]}" "$(cfg_label "$k")"
+        printf '%-18s = %-24s # %s: %s\n' "$k" "$(if [ "$k" = OC_EXTRA ] || [ "$k" = EXTRA_PROBE_URL ]; then printf '%s' "${CFG[$k]}" | _redact_args; else printf '%s' "${CFG[$k]}"; fi)" "${SET_TITLE[$k]}" "$(cfg_label "$k")"
         [ "${2:-}" = -v ] && _set_help "$k" | sed 's/^/      /'
       done; return 0 ;;
     get) [ -n "${2:-}" ] && _is_cfg_key "$2" || { log_err "Unknown setting: ${2:-}"; return 2; }; printf '%s\n' "${CFG[$2]}" ;;
@@ -3245,7 +3284,7 @@ cmd_config() {
          local v="$3"; [ "$2" = ACCOUNT ] && { v=$(account_resolve "$3") || { log_err "Account not found: $3"; return 2; }; }
          settings_validate "$2" "$v" || return 2
          local old=${CFG[$2]}; CFG[$2]=$v; settings_save
-         if [ "$2" = SOCKS_PASS ]; then ev "CONFIG SOCKS_PASS changed"; else ev "CONFIG $2: $old -> $v"; fi
+         _cfg_ev "$2" "$old" "$v"
          log "$2 = $( [ "$2" = SOCKS_PASS ] && echo '****' || cfg_label "$2")"
          case "$2" in WATCH|AUTOSTART) apply_service_prefs ;; esac
          case "$SET_NEEDS_RESTART" in *" $2 "*) svc_active && log_warn "VPN is running: takes effect after a restart (ocm restart).";; esac
