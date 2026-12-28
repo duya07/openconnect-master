@@ -13,7 +13,7 @@ check_eq "重复启动不累积" 2 "$(cl 'iptables -S FORWARD | grep -c ocm-netn
 # 状态文件和 netns 都没了、规则还在：启动时不会走残留清理，只能靠加规则前先删旧的
 clq 'kill -9 $(cat /run/ocmtest-svc/ocm.service.pid); pkill -9 -x openconnect; pkill -9 -x gost; pkill -9 -x socat
   ip netns del ocm_vpn_space; rm -f /var/run/oc_manager.state /var/run/oc_manager.pid; true'; sleep 1
-require "旧规则还留着" [ "$(cl 'iptables -S FORWARD | grep -c ocm-netns')" = 2 ]
+check "强杀后旧规则还留着" [ "$(cl 'iptables -S FORWARD | grep -c ocm-netns')" = 2 ]
 sup_start; check "没有残留记录时启动能连上" wait_for 30 again 3
 check_eq "没有残留记录时启动也不累积" 2 "$(cl 'iptables -S FORWARD | grep -c ocm-netns')"
 clq 'ocm stop'
