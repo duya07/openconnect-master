@@ -4,7 +4,7 @@
 
 **[English](README_EN.md) | 简体中文**
 
-![Version](https://img.shields.io/badge/version-8.2.0-blue?style=flat-square)
+![Version](https://img.shields.io/badge/version-8.3.0-blue?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Linux%20%2B%20systemd-lightgrey?style=flat-square)
 ![Shell](https://img.shields.io/badge/shell-bash-89e051?style=flat-square)
@@ -320,6 +320,14 @@ Netns 模式运行中可选菜单 `9) 🧪 测试 Netns IPv6 连通性`：检查
 
 <a id="upgrade"></a>
 
+## ⬆️ 从 v8.x 升级
+
+1. `ocm stop`（运行中直接覆盖脚本，正在跑的进程会读到一半新一半旧的内容）
+2. 用新脚本覆盖原文件（中英两版选一个，路径不变）
+3. `ocm start`
+
+设置、账户、备用代理列表原样沿用；新增的设置项用默认值。诊断服务如果还是旧版本，`ocm start` 会自动重启它。
+
 ## ⬆️ 从 v7 升级
 
 1. 先用旧版停止 VPN（或升级后直接 `ocm stop`，v8 会清理旧版启动的会话）
@@ -412,6 +420,7 @@ ip netns exec ocm_vpn_space ss -lntp            # gost 在 netns 内监听
 - ✨ **新增**：出口检查 `EGRESS_CHECK`。以前隧道一建立就算「已连接」，出不了公网也显示成功，并且每约 3 分钟重新登录一次。现在 `ocm start` 会确认出口，不通时如实说明并以新退出码 `4` 结束，VPN 留在后台；重连间隔从 `DEGRADED_WAIT` 逐步拉长到 1 小时，恢复后自动清零；状态页显示已持续多久、下次什么时候重连
 - 🔧 **修复**：只下发部分网段的 VPN（分流型）在 Netns 模式下永远连不上，因为判定条件要求默认路由走隧道。现在有任意一条经隧道的路由即可
 - 🔧 **修复**：端口转发方式为 `iptables` 时，诊断服务把正常的代理误判为「没有监听」并反复重连
+- 🔧 **变更**：升级后诊断服务仍在跑旧代码时，`ocm start` / `ocm install-service` 会自动重启它，不影响 VPN 连接
 
 ### v8.2.0 (2026-11-13)
 

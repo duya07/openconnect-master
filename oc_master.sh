@@ -1,6 +1,6 @@
 #!/bin/bash
 # =================================================================
-#   OpenConnect Master Manager - v8.2.0
+#   OpenConnect Master Manager - v8.3.0
 #   - 新增: systemd 托管（ocm.service）。openconnect 改为前台运行，退出后按原因自动重连
 #     （服务器到期终止 / 网络错误 / 认证失败分别处理），netns 与代理在重连期间保持不动；
 #     关闭 SSH 不再影响 VPN。
@@ -15,7 +15,7 @@
 set -euo pipefail
 
 # --- 全局配置 ---
-VERSION="8.2.0"
+VERSION="8.3.0"
 VR_TAG="OC-Master-v${VERSION}"
 SCRIPT_PATH="$(readlink -f "$0")"
 PID_FILE="/var/run/oc_manager.pid"
@@ -38,6 +38,7 @@ SETTINGS_FILE="${CONF_DIR}/settings.conf"
 PROXIES_FILE="${CONF_DIR}/proxies.conf"  # 回落代理列表（600，含明文密码；断线保护 = proxy 时使用）
 RUN_DIR="/run/oc-master"
 RUN_PROFILE="${RUN_DIR}/run.conf"        # 本次启动的生效设置（600；不含 VPN 密码）
+WATCH_VER_FILE="${RUN_DIR}/watch.version" # 正在运行的观察服务是哪个版本；没有这个文件 = 旧版
 PHASE_FILE="${RUN_DIR}/phase"            # supervisor 阶段：starting/connecting/up/reconnecting/stopping/stopped/failed:<原因>
 RESTART_REQ="${RUN_DIR}/restart-request" # 观察进程请求软重连
 PLANNED_REQ="${RUN_DIR}/planned-restart" # supervisor 自己发起的定时重连（区分于服务器终止/软重连）
@@ -1639,6 +1640,8 @@ install_units() {
     if [ "$(cat "$path" 2>/dev/null)" != "$content" ]; then printf '%s\n' "$content" > "$path"; changed=1; fi
   done
   [ $changed = 1 ] && systemctl daemon-reload
+  # 脚本升级后，还在跑的观察服务仍是旧代码：版本不同就重启它。ocm.service（VPN 连接）不动
+  if [ "${CFG[WATCH]:-on}" = on ] && systemctl is-active --quiet "$SVC_WATCH" 2>/dev/null && [ "$(cat "$WATCH_VER_FILE" 2>/dev/null)" != "$VERSION" ]; then systemctl restart "$SVC_WATCH" >/dev/null 2>&1 || true; fi
   apply_service_prefs
   return 0
 }
@@ -2410,6 +2413,7 @@ watch_reload_cfg() {
 _watch() {
   check_root
   set +e
+  mkdir -p "$RUN_DIR"; chmod 700 "$RUN_DIR" 2>/dev/null; printf '%s\n' "$VERSION" > "$WATCH_VER_FILE"
   watch_reload_cfg
   _watch_loop
 }

@@ -4,7 +4,7 @@
 
 **English | [简体中文](README.md)**
 
-![Version](https://img.shields.io/badge/version-8.2.0-blue?style=flat-square)
+![Version](https://img.shields.io/badge/version-8.3.0-blue?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Linux%20%2B%20systemd-lightgrey?style=flat-square)
 ![Shell](https://img.shields.io/badge/shell-bash-89e051?style=flat-square)
@@ -321,6 +321,14 @@ While Netns mode is running, choose menu `9) 🧪 Test Netns IPv6 Connectivity`:
 
 <a id="upgrade"></a>
 
+## ⬆️ Upgrading from v8.x
+
+1. `ocm stop` (overwriting the script while it runs would let the running processes read half old, half new content)
+2. Overwrite the file with the new script (either language version, same path)
+3. `ocm start`
+
+Settings, accounts and the fallback proxy list are kept as they are; new settings use their defaults. If the diagnostic service is still an older version, `ocm start` restarts it automatically.
+
 ## ⬆️ Upgrading from v7
 
 1. Stop the VPN with the old version first (or run `ocm stop` directly after upgrading; v8 cleans up sessions started by the old version)
@@ -413,6 +421,7 @@ ip netns exec ocm_vpn_space ss -lntp            # gost listens inside the netns
 - ✨ **New**: egress check `EGRESS_CHECK`. A tunnel used to count as connected as soon as it existed, even with no internet access, and was logged in again about every 3 minutes. `ocm start` now verifies the egress, says so if it does not work and ends with the new exit code `4` while the VPN stays up in the background; reconnect intervals grow from `DEGRADED_WAIT` to 1 hour and reset after recovery; the status page shows how long it has lasted and when the next attempt is due
 - 🔧 **Fixed**: a VPN that only pushes some networks (split tunnel) never connected in Netns mode, because the default route was required to go through the tunnel. Any route through the tunnel is now enough
 - 🔧 **Fixed**: with `iptables` port forwarding, the diagnostic service mistook a working proxy for one that is not listening and kept reconnecting it
+- 🔧 **Changed**: if the diagnostic service still runs old code after an upgrade, `ocm start` / `ocm install-service` restart it without touching the VPN connection
 
 ### v8.2.0 (2026-11-13)
 

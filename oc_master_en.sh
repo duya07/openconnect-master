@@ -1,6 +1,6 @@
 #!/bin/bash
 # =================================================================
-#   OpenConnect Master Manager - v8.2.0
+#   OpenConnect Master Manager - v8.3.0
 #   - New: systemd management (ocm.service). openconnect now runs in the foreground and is reconnected
 #     automatically according to why it exited (server session expiry / network error / auth failure are handled separately); netns and proxies stay up while reconnecting;
 #     closing SSH no longer affects the VPN.
@@ -15,7 +15,7 @@
 set -euo pipefail
 
 # --- Global Configuration ---
-VERSION="8.2.0"
+VERSION="8.3.0"
 VR_TAG="OC-Master-v${VERSION}"
 SCRIPT_PATH="$(readlink -f "$0")"
 PID_FILE="/var/run/oc_manager.pid"
@@ -38,6 +38,7 @@ SETTINGS_FILE="${CONF_DIR}/settings.conf"
 PROXIES_FILE="${CONF_DIR}/proxies.conf"  # fallback proxy list (600, contains plaintext passwords; used when kill switch = proxy)
 RUN_DIR="/run/oc-master"
 RUN_PROFILE="${RUN_DIR}/run.conf"        # effective settings of the current start (600; no VPN password)
+WATCH_VER_FILE="${RUN_DIR}/watch.version" # version of the running watch service; no such file = an older version
 PHASE_FILE="${RUN_DIR}/phase"            # supervisor phase: starting/connecting/up/reconnecting/stopping/stopped/failed:<reason>
 RESTART_REQ="${RUN_DIR}/restart-request" # watch process requests a soft reconnect
 PLANNED_REQ="${RUN_DIR}/planned-restart" # planned restart started by the supervisor itself (vs. server termination / soft reconnect)
@@ -1639,6 +1640,8 @@ install_units() {
     if [ "$(cat "$path" 2>/dev/null)" != "$content" ]; then printf '%s\n' "$content" > "$path"; changed=1; fi
   done
   [ $changed = 1 ] && systemctl daemon-reload
+  # After an upgrade the running watch service still executes the old code: restart it if the version differs. ocm.service (the VPN connection) is left alone
+  if [ "${CFG[WATCH]:-on}" = on ] && systemctl is-active --quiet "$SVC_WATCH" 2>/dev/null && [ "$(cat "$WATCH_VER_FILE" 2>/dev/null)" != "$VERSION" ]; then systemctl restart "$SVC_WATCH" >/dev/null 2>&1 || true; fi
   apply_service_prefs
   return 0
 }
@@ -2410,6 +2413,7 @@ watch_reload_cfg() {
 _watch() {
   check_root
   set +e
+  mkdir -p "$RUN_DIR"; chmod 700 "$RUN_DIR" 2>/dev/null; printf '%s\n' "$VERSION" > "$WATCH_VER_FILE"
   watch_reload_cfg
   _watch_loop
 }
