@@ -11,6 +11,13 @@ require "菜单加账户的输入顺序对得上" [ "$(tail -n1 "$ACC")" = 'n1|u
 add_with_pass 'pa\\ss1'; check_eq "密码里的反斜杠原样保存" 'pa\ss1' "$(last_pass)"
 add_with_pass ' sp ace '; check_eq "密码首尾空格原样保存" ' sp ace ' "$(last_pass)"
 
+# 只有密码原样保存；其它几项从别处粘贴时常带首尾空格，要去掉
+: > "$ACC"; ui manage_accounts '1\n n1 \n u1 \n p1 \nvpn.example.com \n g1 \n\nx'
+check_eq "主机首尾空格去掉" vpn.example.com "$(tail -n1 "$ACC" | cut -d'|' -f4)"
+check_eq "显示名、用户、认证组首尾空格去掉，密码的保留" 'n1|u1| p1 |vpn.example.com|g1' "$(tail -n1 "$ACC")"
+: > "$ACC"; ui manage_accounts '1\nn1\nu1\np1\nh1.example.com\n\nnc \nx'
+check_eq "协议带尾空格：照样接受，存成 nc" 'n1|u1|p1|h1.example.com||nc' "$(tail -n1 "$ACC")"
+
 three() { accounts 'A|u|p|a.example.com|' 'B|u|p|b.example.com|' 'C|u|p|c.example.com|'; }
 three; settings 'ACCOUNT=2'
 require "删除前默认账户是 B" [ "$(default_name)" = B ]

@@ -696,7 +696,7 @@ EOT
     accounts_list   # v8：列表不再显示密码列
     sep; echo "  1) 添加  2) 删除  3) 返回"; read -rp "选择 [1-3]: " c || { echo; log_info "标准输入已结束，返回。"; return 0; }
     case "$c" in
-      1) IFS= read -rp "显示名: " d; IFS= read -rp "用户: " u; IFS= read -rsp "密码: " p; echo; IFS= read -rp "主机: " h; IFS= read -rp "认证组(可选): " g; IFS= read -rp "协议(可选，留空=用设置里的全局协议；anyconnect/pulse/nc/gp/fortinet/array): " pr
+      1) read -rp "显示名: " d; read -rp "用户: " u; IFS= read -rsp "密码: " p; echo; read -rp "主机: " h; read -rp "认证组(可选): " g; read -rp "协议(可选，留空=用设置里的全局协议；anyconnect/pulse/nc/gp/fortinet/array): " pr
          case "${pr:-}" in ""|anyconnect|pulse|nc|gp|fortinet|array) ;; *) log_err "未知协议：$pr"; read -n1 -s -p "按任意键继续"; continue;; esac
          [ -z "$d" ] || [ -z "$u" ] || [ -z "$p" ] || [ -z "$h" ] && { log_err "必填项不能为空"; read -n1 -s -p "按任意键继续"; continue; }
          # 账户文件用 | 分字段（cut -d'|'），任一字段含 | 都会错位（密码 pa|ss 会被读成 pa）

@@ -696,7 +696,7 @@ EOT
     accounts_list   # v8: the list no longer shows the password column
     sep; echo "  1) Add  2) Delete  3) Back"; read -rp "Select [1-3]: " c || { echo; log_info "Standard input ended, returning."; return 0; }
     case "$c" in
-      1) IFS= read -rp "Display name: " d; IFS= read -rp "Username: " u; IFS= read -rsp "Password: " p; echo; IFS= read -rp "Host: " h; IFS= read -rp "Auth group (optional): " g; IFS= read -rp "Protocol (optional, empty = global protocol from settings; anyconnect/pulse/nc/gp/fortinet/array): " pr
+      1) read -rp "Display name: " d; read -rp "Username: " u; IFS= read -rsp "Password: " p; echo; read -rp "Host: " h; read -rp "Auth group (optional): " g; read -rp "Protocol (optional, empty = global protocol from settings; anyconnect/pulse/nc/gp/fortinet/array): " pr
          case "${pr:-}" in ""|anyconnect|pulse|nc|gp|fortinet|array) ;; *) log_err "Unknown protocol: $pr"; read -n1 -s -p "Press any key to continue"; continue;; esac
          [ -z "$d" ] || [ -z "$u" ] || [ -z "$p" ] || [ -z "$h" ] && { log_err "Required fields cannot be empty"; read -n1 -s -p "Press any key to continue"; continue; }
          # The accounts file separates fields with | (cut -d'|'); any field containing | shifts the fields (password pa|ss would be read as pa)
