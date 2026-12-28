@@ -57,6 +57,7 @@ SVC_WATCH="ocm-watch.service"
 UNIT_DIR="/etc/systemd/system"
 START_TIMEOUT=90                         # ocm start 等待隧道就绪的最长时间（秒）
 SESSION_RESTART_MIN=600                  # 定时重连的最短会话时长（秒），防止误填过小反复登录
+STABLE_SECS=300                          # 隧道就绪后稳定这么久（秒），重连退避才从头开始
 OC_TUN_DEFAULT="ocmtun0"                 # 默认全局模式的隧道网卡名（netns 模式在命名空间里，仍是 tun0）
 
 # --- 路由与网络配置 ---
@@ -774,7 +775,7 @@ on：在 netns 的 resolv.conf 加 options timeout:1 attempts:3 rotate，丢包�
 IPv6 且你要经代理走 IPv6 时才需要；全局开启可能让宿主不再接受 IPv6 路由通告（RA）。不确定就保持关。";;
     AUTO_RECONNECT) echo "openconnect 退出后自动重新连接（服务器到期终止 → 约 2 秒后重连；网络错误 → 按退避间隔重试；
 认证失败 → 计数，达到阈值即暂停，防止账号被锁）。关闭后掉线即停止并清理。";;
-    BACKOFF) echo "网络类失败时的重试间隔序列（秒），第 N 次失败用第 N 个值，超出用最后一个。服务器到期终止不走退避。";;
+    BACKOFF) echo "网络类失败时的重试间隔序列（秒），第 N 次失败用第 N 个值，超出用最后一个。服务器到期终止不走退避。会话稳定满 5 分钟后，重新从第 1 个值开始。";;
     MAX_PER_HOUR) echo "1 小时内最多重连几次，超过则等到窗口滑出再试。防止异常时疯狂重试触发服务器风控。";;
     AUTH_FAIL_PAUSE) echo "连续几次认证失败（密码错误/账号被拒）后暂停自动重连，避免把账号锁掉。
 首次启动就认证失败会立即停止。恢复：确认账号后 ocm heal on 或重新启动。";;
@@ -1577,7 +1578,7 @@ apply_service_prefs() {
 # ============================================================================
 #  supervisor（由 systemd 以 `ocm _supervise` 运行，不要手动调用）
 # ============================================================================
-SUP_STOP=0; OC_PID=""; GOST_PID=""; SESSION_N=0; EVER_UP=0; OC_START=0; PAUSED_REASON=""
+SUP_STOP=0; OC_PID=""; GOST_PID=""; SESSION_N=0; EVER_UP=0; OC_START=0; UP_AT=0; PAUSED_REASON=""
 GW_NAME=""; GW_IP=""; LAUNCH_LOG=""
 declare -A LIVE=()
 OC_ARGS=(); OC_PREFIX=()
@@ -1886,7 +1887,9 @@ sup_classify() {
   if grep -qiE 'Server terminated connection|Session terminated by server|session expired|session timed out' "$SESSION_LOG" 2>/dev/null; then echo server-terminated; return; fi
   if [ -f "$PLANNED_REQ" ]; then rm -f "$PLANNED_REQ"; case "$rc" in 0|137|143) echo planned; return ;; esac; fi
   if [ $req = 1 ]; then echo watch-request; return; fi
-  if [ "$rc" = 2 ] || grep -qiE 'login failed|authentication failed|invalid (user|pass|cred)|incorrect (user|pass)|password (has )?expired|account (is )?(locked|disabled)|cookie was rejected|failed to authenticate' "$SESSION_LOG" 2>/dev/null; then echo auth; return; fi
+  # 账号密码错只看「这次没连上」的会话：连上过就证明密码是对的。凭证（cookie）被拒是会话失效，不是密码错
+  if [ "$up" = 0 ] && grep -qiE 'login failed|authentication failed|invalid (user|pass|cred)|incorrect (user|pass)|password (has )?expired|account (is )?(locked|disabled)|failed to authenticate' "$SESSION_LOG" 2>/dev/null; then echo auth; return; fi
+  if [ "$rc" = 2 ] || grep -qiE 'cookie (was rejected|is no longer valid|is not acceptable)' "$SESSION_LOG" 2>/dev/null; then echo session-expired; return; fi
   if grep -qiE 'frmConfirmation|already (logged|signed) in|maximum number of (open )?(sessions|users)|session limit' "$SESSION_LOG" 2>/dev/null; then echo session-confirm; return; fi
   if [ "$up" = 0 ] && [ "$(grep -c frmLogin "$SESSION_LOG" 2>/dev/null)" -ge 4 ]; then echo auth; return; fi
   echo network
@@ -1943,6 +1946,7 @@ sup_planned_check() {
 
 sup_on_up() {
   local first=0 took=$(( $(now_s) - OC_START )); [ "$EVER_UP" = 0 ] && first=1
+  UP_AT=$(now_s)
   EVER_UP=1
   if [ "${CFG[MODE]}" = netns ]; then
     [ "${CFG[DNS_FAST]}" = on ] && dns_fast_apply
@@ -1997,7 +2001,7 @@ _supervise() {
   sup_write_state
   sup_build_oc
 
-  local fails=0 authfails=0 rc kind age delay idx up t0 interval
+  local fails=0 authfails=0 rc kind age delay idx up t0 interval lived
   local -a attempts=() B=()
   while [ "$SUP_STOP" = 0 ]; do
     live_reload
@@ -2021,6 +2025,7 @@ _supervise() {
     done
     [ "$SUP_STOP" = 1 ] && break
     wait "$OC_PID" 2>/dev/null; rc=$?
+    lived=0; [ "$up" = 1 ] && lived=$(( $(now_s) - UP_AT ))
     [ "$SUP_STOP" = 1 ] && break
     set_phase reconnecting   # 立刻反映掉线，不要在判断原因的这几秒里仍显示 up
     rm -f "$PID_FILE"
@@ -2031,17 +2036,17 @@ _supervise() {
     sup_log "openconnect 已退出（rc=$rc，原因：$kind，本次会话 $(fmt_dur $age)）"
     tail -n 4 "$SESSION_LOG" 2>/dev/null | while IFS= read -r l; do ev "OCLAST $l"; done
 
+    # 会话稳定满 STABLE_SECS 才把退避清零；刚连上就断的继续累加，免得反复快速重连
+    [ "$lived" -ge "$STABLE_SECS" ] && fails=0
+    [ "$up" = 1 ] && authfails=0
     case "$kind" in
-      server-terminated|watch-request) delay=2; fails=0 ;;
-      planned) delay=1; fails=0 ;;
-      auth) authfails=$((authfails+1)); fails=$((fails+1)) ;;
-      *) fails=$((fails+1)) ;;
+      server-terminated|watch-request) delay=2 ;;
+      planned) delay=1 ;;
+      session-expired) if [ "$lived" -ge "$STABLE_SECS" ]; then delay=2; else fails=$((fails+1)); delay=""; fi ;;
+      auth) authfails=$((authfails+1)); fails=$((fails+1)); delay="" ;;
+      *) fails=$((fails+1)); delay="" ;;
     esac
-    [ "$up" = 1 ] && [ "$kind" != auth ] && authfails=0
-    case "$kind" in
-      server-terminated|watch-request|planned) : ;;
-      *) idx=$((fails-1)); [ $idx -ge ${#B[@]} ] && idx=$(( ${#B[@]} - 1 )); [ $idx -lt 0 ] && idx=0; delay=${B[$idx]} ;;
-    esac
+    if [ -z "$delay" ]; then idx=$((fails-1)); [ $idx -ge ${#B[@]} ] && idx=$(( ${#B[@]} - 1 )); delay=${B[$idx]}; fi
 
     if [ "${LIVE[AUTO_RECONNECT]}" != on ] && [ "$kind" != planned ]; then sup_log "自动重连已关闭，停止"; ev "SUP no-reconnect (AUTO_RECONNECT=off)"; PAUSED_REASON="stopped:no-reconnect"; break; fi
     if [ "$kind" = auth ] && { [ "$EVER_UP" = 0 ] || [ "$authfails" -ge "${LIVE[AUTH_FAIL_PAUSE]}" ]; }; then

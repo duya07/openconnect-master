@@ -193,9 +193,10 @@ Exit codes: `0` success, `1` failure, `2` usage error, `3` already running / sta
 |---|---|---|
 | `server-terminated` | Output contains `Server terminated connection` / `Session terminated by server` | Reconnect after ~2 seconds (no backoff) |
 | `watch-request` | The diagnostic service found "process running but no connectivity" and requested a soft reconnect | Reconnect after ~2 seconds |
-| `auth` | Exit code 2 (cookie/authentication rejected) or login-failure wording | Counted; failure on the very first start or reaching the consecutive threshold → pause |
+| `auth` | This attempt never connected and the output has login-failure wording | Counted; failure on the very first start or reaching the consecutive threshold → pause |
+| `session-expired` | Exit code 2 / cookie rejected (e.g. the gateway restarted) | Connected for at least 300 seconds → reconnect after ~2 seconds; otherwise retry with backoff. Not counted as an authentication failure |
 | `session-confirm` | The server demands an interactive page, such as confirming an existing session | Retry with backoff |
-| `network` | Everything else (DNS, TCP, TLS failures, process crash, etc.) | Retry with `BACKOFF`, limited by `MAX_PER_HOUR` |
+| `network` | Everything else (DNS, TCP, TLS failures, process crash, etc.) | Retry with `BACKOFF`, limited by `MAX_PER_HOUR`. A session that lasted at least 300 seconds restarts the backoff |
 
 > When openconnect receives a termination notice from the server (e.g. session expiry) it **exits immediately**; `--reconnect-timeout` does not cover this case — which is exactly why an external reconnect is needed.
 > Before reconnecting, the supervisor restores the netns default route and resolv.conf to the baseline, so it can reconnect even if openconnect was force-killed and never got to clean up.
@@ -403,6 +404,8 @@ ip netns exec ocm_vpn_space ss -lntp            # gost listens inside the netns
 - 🔧 **Fixed**: restart (menu 2 / `ocm restart`) used to stop first and check afterwards, so cancelling or a failed check left the VPN down. It now stops only after confirmation and all checks have passed
 - 🔧 **Fixed**: with the kill switch on, a VPN gateway whose name moved to a new address was still contacted at the old one. The name is now resolved again before each reconnect
 - 🔧 **Fixed**: if the network was not ready at boot (no default route, or the gateway name did not resolve yet) the service gave up, so connecting at boot did not work. It now retries after 5 / 10 / 20 / 30 / 60 seconds and then every 60 seconds, logs what it is waiting for, and `ocm stop` interrupts it at any time
+- 🔧 **Fixed**: an expired session (for example after a gateway restart) was treated as a wrong password and stopped the service for good after 3 times. It is now recognised as `session-expired` and reconnected; a wrong password on the first start still stops at once
+- 🔧 **Fixed**: the reconnect delay only ever grew across sessions, so after a while every drop meant waiting up to 15 minutes. It now starts over once a session has been stable for 300 seconds
 
 ### v8.2.0 (2026-11-13)
 

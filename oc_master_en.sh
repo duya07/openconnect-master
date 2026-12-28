@@ -57,6 +57,7 @@ SVC_WATCH="ocm-watch.service"
 UNIT_DIR="/etc/systemd/system"
 START_TIMEOUT=90                         # max time (seconds) ocm start waits for the tunnel to come up
 SESSION_RESTART_MIN=600                  # shortest session length (seconds) for planned restarts, so a tiny value cannot cause repeated logins
+STABLE_SECS=300                          # once a tunnel has been up this long (seconds), reconnect backoff starts over
 OC_TUN_DEFAULT="ocmtun0"                 # tunnel interface name in Default global mode (in netns mode it lives in the namespace and is still tun0)
 
 # --- Routing & Network Config ---
@@ -774,7 +775,7 @@ Netns mode only; re-applied automatically after every (re)connect (vpnc-script r
 IPv6 and you want IPv6 through the proxy; enabling it globally may stop the host accepting IPv6 router advertisements (RA). If unsure, keep it off.";;
     AUTO_RECONNECT) echo "Reconnect automatically after openconnect exits (server session expiry -> reconnect after about 2 seconds; network error -> retry with backoff;
 auth failure -> counted, pause once the threshold is reached so the account is not locked). When off, a disconnect stops and cleans up.";;
-    BACKOFF) echo "Retry interval sequence (seconds) for network failures; the Nth failure uses the Nth value, beyond that the last one. Server session expiry does not use backoff.";;
+    BACKOFF) echo "Retry interval sequence (seconds) for network failures; the Nth failure uses the Nth value, beyond that the last one. Server session expiry does not use backoff. After a session has been stable for 5 minutes, it starts from the first value again.";;
     MAX_PER_HOUR) echo "Max reconnects within 1 hour; beyond that wait until the window slides. Prevents frantic retries from triggering server risk controls on errors.";;
     AUTH_FAIL_PAUSE) echo "Pause auto reconnect after this many consecutive auth failures (wrong password/account rejected), so the account is not locked.
 An auth failure on the very first start stops immediately. To resume: check the account, then ocm heal on or start again.";;
@@ -1577,7 +1578,7 @@ apply_service_prefs() {
 # ============================================================================
 #  supervisor (run by systemd as `ocm _supervise`; do not call manually)
 # ============================================================================
-SUP_STOP=0; OC_PID=""; GOST_PID=""; SESSION_N=0; EVER_UP=0; OC_START=0; PAUSED_REASON=""
+SUP_STOP=0; OC_PID=""; GOST_PID=""; SESSION_N=0; EVER_UP=0; OC_START=0; UP_AT=0; PAUSED_REASON=""
 GW_NAME=""; GW_IP=""; LAUNCH_LOG=""
 declare -A LIVE=()
 OC_ARGS=(); OC_PREFIX=()
@@ -1886,7 +1887,9 @@ sup_classify() {
   if grep -qiE 'Server terminated connection|Session terminated by server|session expired|session timed out' "$SESSION_LOG" 2>/dev/null; then echo server-terminated; return; fi
   if [ -f "$PLANNED_REQ" ]; then rm -f "$PLANNED_REQ"; case "$rc" in 0|137|143) echo planned; return ;; esac; fi
   if [ $req = 1 ]; then echo watch-request; return; fi
-  if [ "$rc" = 2 ] || grep -qiE 'login failed|authentication failed|invalid (user|pass|cred)|incorrect (user|pass)|password (has )?expired|account (is )?(locked|disabled)|cookie was rejected|failed to authenticate' "$SESSION_LOG" 2>/dev/null; then echo auth; return; fi
+  # Only a session that never came up can mean wrong credentials: having connected proves the password. A rejected cookie means the session expired, not a bad password
+  if [ "$up" = 0 ] && grep -qiE 'login failed|authentication failed|invalid (user|pass|cred)|incorrect (user|pass)|password (has )?expired|account (is )?(locked|disabled)|failed to authenticate' "$SESSION_LOG" 2>/dev/null; then echo auth; return; fi
+  if [ "$rc" = 2 ] || grep -qiE 'cookie (was rejected|is no longer valid|is not acceptable)' "$SESSION_LOG" 2>/dev/null; then echo session-expired; return; fi
   if grep -qiE 'frmConfirmation|already (logged|signed) in|maximum number of (open )?(sessions|users)|session limit' "$SESSION_LOG" 2>/dev/null; then echo session-confirm; return; fi
   if [ "$up" = 0 ] && [ "$(grep -c frmLogin "$SESSION_LOG" 2>/dev/null)" -ge 4 ]; then echo auth; return; fi
   echo network
@@ -1943,6 +1946,7 @@ sup_planned_check() {
 
 sup_on_up() {
   local first=0 took=$(( $(now_s) - OC_START )); [ "$EVER_UP" = 0 ] && first=1
+  UP_AT=$(now_s)
   EVER_UP=1
   if [ "${CFG[MODE]}" = netns ]; then
     [ "${CFG[DNS_FAST]}" = on ] && dns_fast_apply
@@ -1997,7 +2001,7 @@ _supervise() {
   sup_write_state
   sup_build_oc
 
-  local fails=0 authfails=0 rc kind age delay idx up t0 interval
+  local fails=0 authfails=0 rc kind age delay idx up t0 interval lived
   local -a attempts=() B=()
   while [ "$SUP_STOP" = 0 ]; do
     live_reload
@@ -2021,6 +2025,7 @@ _supervise() {
     done
     [ "$SUP_STOP" = 1 ] && break
     wait "$OC_PID" 2>/dev/null; rc=$?
+    lived=0; [ "$up" = 1 ] && lived=$(( $(now_s) - UP_AT ))
     [ "$SUP_STOP" = 1 ] && break
     set_phase reconnecting   # reflect the disconnect immediately; do not keep showing up during the seconds spent classifying the cause
     rm -f "$PID_FILE"
@@ -2031,17 +2036,17 @@ _supervise() {
     sup_log "openconnect exited (rc=$rc, reason: $kind, session lasted $(fmt_dur $age))"
     tail -n 4 "$SESSION_LOG" 2>/dev/null | while IFS= read -r l; do ev "OCLAST $l"; done
 
+    # Backoff is reset only after a session was stable for STABLE_SECS; sessions that drop right away keep adding up, so reconnects do not hammer the server
+    [ "$lived" -ge "$STABLE_SECS" ] && fails=0
+    [ "$up" = 1 ] && authfails=0
     case "$kind" in
-      server-terminated|watch-request) delay=2; fails=0 ;;
-      planned) delay=1; fails=0 ;;
-      auth) authfails=$((authfails+1)); fails=$((fails+1)) ;;
-      *) fails=$((fails+1)) ;;
+      server-terminated|watch-request) delay=2 ;;
+      planned) delay=1 ;;
+      session-expired) if [ "$lived" -ge "$STABLE_SECS" ]; then delay=2; else fails=$((fails+1)); delay=""; fi ;;
+      auth) authfails=$((authfails+1)); fails=$((fails+1)); delay="" ;;
+      *) fails=$((fails+1)); delay="" ;;
     esac
-    [ "$up" = 1 ] && [ "$kind" != auth ] && authfails=0
-    case "$kind" in
-      server-terminated|watch-request|planned) : ;;
-      *) idx=$((fails-1)); [ $idx -ge ${#B[@]} ] && idx=$(( ${#B[@]} - 1 )); [ $idx -lt 0 ] && idx=0; delay=${B[$idx]} ;;
-    esac
+    if [ -z "$delay" ]; then idx=$((fails-1)); [ $idx -ge ${#B[@]} ] && idx=$(( ${#B[@]} - 1 )); delay=${B[$idx]}; fi
 
     if [ "${LIVE[AUTO_RECONNECT]}" != on ] && [ "$kind" != planned ]; then sup_log "Auto reconnect is off, stopping"; ev "SUP no-reconnect (AUTO_RECONNECT=off)"; PAUSED_REASON="stopped:no-reconnect"; break; fi
     if [ "$kind" = auth ] && { [ "$EVER_UP" = 0 ] || [ "$authfails" -ge "${LIVE[AUTH_FAIL_PAUSE]}" ]; }; then
