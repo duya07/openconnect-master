@@ -1058,6 +1058,14 @@ _pct_enc() {
   done
   printf '%s' "$o"
 }
+# Percent-decode a URL part. Returns 1 on broken encoding or if control characters (newline etc.) come out
+_pct_dec() {
+  local o re='%([^0-9A-Fa-f]|.[^0-9A-Fa-f]|.?$|00)'
+  [[ ! "$1" =~ $re ]] || return 1
+  o=${1//\\/\\\\}; printf -v o '%b' "${o//%/\\x}"
+  case "$o" in *[[:cntrl:]]*) return 1 ;; esac
+  printf '%s' "$o"
+}
 # Parse one line → P_NAME P_TYPE P_HOST P_PORT P_AUTH, P_URL (for gost, includes auth, kept in memory only); on failure sets P_ERR and returns 1
 proxy_parse() {
   local line="${1%$'\r'}" rest
@@ -1119,11 +1127,22 @@ _main_gen_yaml() {
 }
 # Generate the gost config: $1=URL $2=original address $3=actual IP $4=proxy port $5=listen (addr:port) $6=whether the listener uses SOCKS5 auth $7=output file
 _proxy_gen_yaml() {
-  local url="$1" host="$2" ip="$3" port="$4" listen="$5" auth="$6" out="$7" gl tmp
+  local url="$1" host="$2" ip="$3" port="$4" listen="$5" auth="$6" out="$7" gl tmp ph="" pw="" l re='^([A-Za-z0-9+]+://[^@/?#:]*):([^@/?#]+)@(.*)$'
   gl="socks5://${listen}"
+  # gost -O only prints the parsed config and exits, without listening, but the URL shows up in the process arguments: the password is swapped for a random placeholder and put back afterwards.
+  # Forms without user:password@ (ss with everything in base64, ?auth=) are passed to gost as they are
+  if [[ "$url" =~ $re ]]; then
+    pw=$(_pct_dec "${BASH_REMATCH[2]}") || return 1
+    ph=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); [ ${#ph} = 32 ] || return 1
+    ph="OCMPH$ph"; url="${BASH_REMATCH[1]}:${ph}@${BASH_REMATCH[3]}"
+  fi
   tmp=$(umask 077; mktemp "${out}.XXXXXX") || return 1
-  # gost -O only prints the parsed config and exits without listening; the URL (with password) appears in a root process's arguments only for this instant
   if ! timeout 10 gost -L "$gl" -F "$url" -O yaml > "$tmp" 2>/dev/null || ! grep -q '^chains:' "$tmp"; then rm -f "$tmp"; return 1; fi
+  if [ -n "$ph" ]; then
+    ( umask 077; while IFS= read -r l; do [[ "$l" != *"password: $ph" ]] || l="${l%"$ph"}$(_yaml_q "$pw")"; printf '%s\n' "$l"; done < "$tmp" > "$tmp.1" )
+    if [ ! -s "$tmp.1" ] || grep -q "$ph" "$tmp.1"; then rm -f "$tmp" "$tmp.1"; return 1; fi
+    mv -f "$tmp.1" "$tmp"
+  fi
   if [ "$host" != "$ip" ]; then
     # Replace the node address with the resolved IP (no DNS inside netns while the VPN is down); TLS serverName keeps the original domain
     ( umask 077; awk -v from="addr: ${host}:${port}" -v to="addr: ${ip}:${port}" '

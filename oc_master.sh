@@ -1058,6 +1058,14 @@ _pct_enc() {
   done
   printf '%s' "$o"
 }
+# URL 百分号解码。编码写坏、或解出控制字符（换行等）时返回 1
+_pct_dec() {
+  local o re='%([^0-9A-Fa-f]|.[^0-9A-Fa-f]|.?$|00)'
+  [[ ! "$1" =~ $re ]] || return 1
+  o=${1//\\/\\\\}; printf -v o '%b' "${o//%/\\x}"
+  case "$o" in *[[:cntrl:]]*) return 1 ;; esac
+  printf '%s' "$o"
+}
 # 解析一行 → P_NAME P_TYPE P_HOST P_PORT P_AUTH，P_URL（gost 用，含认证，只留在内存）；失败时设 P_ERR 并返回 1
 proxy_parse() {
   local line="${1%$'\r'}" rest
@@ -1119,11 +1127,22 @@ _main_gen_yaml() {
 }
 # 生成 gost 配置：$1=URL $2=原地址 $3=实际 IP $4=代理端口 $5=监听（地址:端口）$6=监听是否带 SOCKS5 认证 $7=输出文件
 _proxy_gen_yaml() {
-  local url="$1" host="$2" ip="$3" port="$4" listen="$5" auth="$6" out="$7" gl tmp
+  local url="$1" host="$2" ip="$3" port="$4" listen="$5" auth="$6" out="$7" gl tmp ph="" pw="" l re='^([A-Za-z0-9+]+://[^@/?#:]*):([^@/?#]+)@(.*)$'
   gl="socks5://${listen}"
+  # gost -O 只打印解析后的配置就退出、不监听，但 URL 会出现在进程参数里：先把密码换成随机占位符，生成后再换回来。
+  # 没有「用户:密码@」的写法（ss 整段 base64、?auth=）原样交给 gost
+  if [[ "$url" =~ $re ]]; then
+    pw=$(_pct_dec "${BASH_REMATCH[2]}") || return 1
+    ph=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); [ ${#ph} = 32 ] || return 1
+    ph="OCMPH$ph"; url="${BASH_REMATCH[1]}:${ph}@${BASH_REMATCH[3]}"
+  fi
   tmp=$(umask 077; mktemp "${out}.XXXXXX") || return 1
-  # gost -O 只打印解析后的配置就退出、不监听；URL（含密码）只在这一瞬间出现在 root 进程的参数里
   if ! timeout 10 gost -L "$gl" -F "$url" -O yaml > "$tmp" 2>/dev/null || ! grep -q '^chains:' "$tmp"; then rm -f "$tmp"; return 1; fi
+  if [ -n "$ph" ]; then
+    ( umask 077; while IFS= read -r l; do [[ "$l" != *"password: $ph" ]] || l="${l%"$ph"}$(_yaml_q "$pw")"; printf '%s\n' "$l"; done < "$tmp" > "$tmp.1" )
+    if [ ! -s "$tmp.1" ] || grep -q "$ph" "$tmp.1"; then rm -f "$tmp" "$tmp.1"; return 1; fi
+    mv -f "$tmp.1" "$tmp"
+  fi
   if [ "$host" != "$ip" ]; then
     # 节点地址换成已解析的 IP（断线期间 netns 里做不了 DNS）；TLS 的 serverName 仍保留原域名
     ( umask 077; awk -v from="addr: ${host}:${port}" -v to="addr: ${ip}:${port}" '
