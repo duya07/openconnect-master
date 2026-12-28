@@ -1456,7 +1456,7 @@ _fwd_teardown() {
   case "${1:-}" in
     socat|iptables) "_fwd_teardown_$1" ;;
     # 状态文件丢了，或更早版本的状态文件没有 FORWARDER 键：有什么拆什么
-    *) _fwd_teardown_socat; _fwd_teardown_iptables ;;
+    *) _fwd_teardown_socat; _fwd_teardown_iptables; _fwd_purge ;;
   esac
 }
 
@@ -1502,15 +1502,18 @@ _fwd_rule() { # has|add|del 状态键
   # shellcheck disable=SC2086  # 规则串要按空格拆成参数
   "$IPTABLES_CMD" -w -t $t $op $ch ${!2} 2>/dev/null
 }
+# 按目标地址清掉残留的转发规则，不看状态文件：它丢了（/run 被清、异常退出）的话，留下的规则会让别的机器
+# 在「仅本机」监听时也能连上代理，或劫持本机发往外部同端口的流量。只在会话第一次配置转发前和拆除时用
+_fwd_purge() {
+  local n=${VETH_NS_IP//./\\.} h=${VETH_HOST_IP//./\\.} l
+  while IFS= read -r l; do xargs "$IPTABLES_CMD" -w -t nat <<<"-D ${l#-A }" 2>/dev/null || true; done < <("$IPTABLES_CMD" -w -t nat -S 2>/dev/null \
+    | grep -E -- "^-A (OUTPUT|PREROUTING) .*--to-destination $n:[0-9]+( |\$)|^-A POSTROUTING .*-d $n/32 .*--to-source $h( |\$)")
+}
 # shellcheck disable=SC2034  # RULE_* 经 ${!RULE_@} 使用
 _fwd_sync_iptables() {
   # 必须拆成几条 local：同一条 local 语句里的 ${port} 在展开时还没生效，会去调用链上层找同名变量。
   local port="$1" a n k prev=" ${!RULE_@} "; shift
   local dst="${VETH_NS_IP}:${port}"; local -A keep=()
-  # 清一次旧版本遗留的 OUTPUT 规则：旧版"对全网开放"那条没有 addrtype 限制，如果 state 文件
-  # 丢了（/var/run 被清、或跨模式异常），它既删不掉也发现不了——而它会排在新规则前面，
-  # 于是本机发往外部主机同端口的流量仍被劫持，表现为"升级了却没变化"。
-  "$IPTABLES_CMD" -w -t nat -D OUTPUT -p tcp --dport "${port}" -j DNAT --to-destination "${dst}" 2>/dev/null || true
   # 关键前提：本机产生的流量经 OUTPUT DNAT 后，源地址仍然是 127.0.0.1。DNAT 之后
   # netfilter 会重新做一次路由（ip_route_me_harder），内核按 route_localnet 判断
   # 127.0.0.0/8 能不能从"这个接口"出去；默认 0 = 不能，包被当 martian 丢弃，
@@ -1897,6 +1900,7 @@ sup_start_proxy() {
 # 转发对账一次：记下补上的、撤下的和丢了的，再更新状态文件
 sup_fwd_sync() {
   local old=",${_FWD_UP:-}," was="${_FWD_DESC:-}" rc=0 a l; local -a as=()
+  [ -n "$was" ] || _fwd_purge
   _fwd_sync "${CFG[FORWARDER]}" "${CFG[SOCKS_PORT]}" "${CFG[LISTEN]}" || rc=1
   _FWD_AT=$(now_s)
   if [ -z "$was" ] && [ $rc = 1 ]; then _fwd_teardown "${CFG[FORWARDER]}"; return 1; fi

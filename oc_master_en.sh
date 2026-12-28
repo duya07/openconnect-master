@@ -1456,7 +1456,7 @@ _fwd_teardown() {
   case "${1:-}" in
     socat|iptables) "_fwd_teardown_$1" ;;
     # State file lost, or written by an older version without the FORWARDER key: remove whatever is there
-    *) _fwd_teardown_socat; _fwd_teardown_iptables ;;
+    *) _fwd_teardown_socat; _fwd_teardown_iptables; _fwd_purge ;;
   esac
 }
 
@@ -1502,15 +1502,18 @@ _fwd_rule() { # has|add|del state-key
   # shellcheck disable=SC2086  # the rule string has to be split into arguments
   "$IPTABLES_CMD" -w -t $t $op $ch ${!2} 2>/dev/null
 }
+# Remove leftover forwarding rules by their target address, regardless of the state file: if that is lost (/run cleared, abnormal exit),
+# they would let other machines reach the proxy even with "local only", or hijack local traffic to the same port on external hosts. Used only before the first setup of a session and on teardown
+_fwd_purge() {
+  local n=${VETH_NS_IP//./\\.} h=${VETH_HOST_IP//./\\.} l
+  while IFS= read -r l; do xargs "$IPTABLES_CMD" -w -t nat <<<"-D ${l#-A }" 2>/dev/null || true; done < <("$IPTABLES_CMD" -w -t nat -S 2>/dev/null \
+    | grep -E -- "^-A (OUTPUT|PREROUTING) .*--to-destination $n:[0-9]+( |\$)|^-A POSTROUTING .*-d $n/32 .*--to-source $h( |\$)")
+}
 # shellcheck disable=SC2034  # the RULE_* variables are used through ${!RULE_@}
 _fwd_sync_iptables() {
   # Must be split into several locals: within one local statement ${port} is not yet in effect when expanded and would be looked up in the callers.
   local port="$1" a n k prev=" ${!RULE_@} "; shift
   local dst="${VETH_NS_IP}:${port}"; local -A keep=()
-  # Clear the leftover OUTPUT rule from older versions once: the old "open to all" rule had no addrtype restriction; if the state file
-  # is lost (/var/run cleared, or a cross-mode failure) it can neither be deleted nor found - and it sits ahead of the new rule,
-  # so local traffic to the same port on external hosts is still hijacked, showing up as "upgraded but nothing changed".
-  "$IPTABLES_CMD" -w -t nat -D OUTPUT -p tcp --dport "${port}" -j DNAT --to-destination "${dst}" 2>/dev/null || true
   # Key precondition: after OUTPUT DNAT, locally generated traffic still has source address 127.0.0.1. After DNAT
   # netfilter re-routes the packet (ip_route_me_harder), and the kernel uses route_localnet to decide whether
   # 127.0.0.0/8 may leave "this interface"; the default 0 = no, the packet is dropped as a martian,
@@ -1897,6 +1900,7 @@ sup_start_proxy() {
 # Check the forwarding once: log what was added, dropped or found missing, then update the state file
 sup_fwd_sync() {
   local old=",${_FWD_UP:-}," was="${_FWD_DESC:-}" rc=0 a l; local -a as=()
+  [ -n "$was" ] || _fwd_purge
   _fwd_sync "${CFG[FORWARDER]}" "${CFG[SOCKS_PORT]}" "${CFG[LISTEN]}" || rc=1
   _FWD_AT=$(now_s)
   if [ -z "$was" ] && [ $rc = 1 ]; then _fwd_teardown "${CFG[FORWARDER]}"; return 1; fi
