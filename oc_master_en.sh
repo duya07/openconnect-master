@@ -1817,7 +1817,7 @@ dns_fast_apply() {
 # Before each reconnect, check whether the gateway name moved to another address (only needed with the kill switch on, where the address is fixed in the firewall exception and in --resolve).
 # If the old address is still among the results, or nothing resolves right now, keep it. The new address is allowed before the old exception is removed, so there is no gap
 gw_refresh() {
-  [ "${CFG[MODE]}" = netns ] && [ -n "$GW_IP" ] || return 0
+  [ "${CFG[MODE]}" = netns ] && [[ "${CFG[KILL_SWITCH]}" =~ ^(on|proxy)$ ]] && [ -n "$GW_IP" ] || return 0
   local all new; local -a NSX=("$IP_CMD" netns exec "$NETNS_NAME")
   all=$(timeout 5 getent ahostsv4 "$GW_NAME" 2>/dev/null | awk '{print $1}')
   [ -n "$all" ] || return 0
@@ -2202,7 +2202,7 @@ show_summary() {
   printf '    %-14s %s\n' "${SET_TITLE[AUTO_RECONNECT]}" "$(cfg_label AUTO_RECONNECT)"
   printf '    %-14s %s\n' "${SET_TITLE[SESSION_RESTART]}" "$(cfg_label SESSION_RESTART)"
   [ "${CFG[MTU]}" != auto ] && printf '    %-14s %s\n' "MTU" "${CFG[MTU]}"
-  [ -n "$(cfg_label OC_EXTRA)" ] && printf '    %-14s %s\n' "Extra args" "$(cfg_label OC_EXTRA)"
+  [ -n "${CFG[OC_EXTRA]}" ] && printf '    %-14s %s\n' "Extra args" "$(cfg_label OC_EXTRA)"
   return 0
 }
 
@@ -2459,7 +2459,7 @@ cmd_status() {
     read -r st wsince rest < "$WATCH_LIB/current"
     local el; if el=$(egress_line); then printf 'Diagnosis : %s\n' "$el"
     else
-    printf 'Diag verdict: %s (for %s)\n' "$st" "$(fmt_dur $(( $(now_s) - wsince )))"
+      printf 'Diag verdict: %s (for %s)\n' "$st" "$(fmt_dur $(( $(now_s) - wsince )))"
       case "$st $rest" in "UP "*" chk=none"*) [ "${CFG[EGRESS_CHECK]}" != auto ] || echo "            This VPN only takes some networks; the internet egress is not checked." ;; esac
     fi
     local eg; eg=$(grep -o ' eg=[0-9.]*' "$SAMPLES" 2>/dev/null | tail -n1 | cut -d= -f2 || true)

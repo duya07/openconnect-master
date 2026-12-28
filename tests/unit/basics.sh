@@ -26,4 +26,9 @@ check_lacks "账户列表不显示密码" 'p\2' "$(lib accounts_list)"
 check_eq "代理：竖线写法自动编码" 'socks5://user:p%40ss%3Aw@203.0.113.20:1080' "$(lib "proxy_parse 'x|s5|203.0.113.20|1080|user|p@ss:w'; echo \"\$P_URL\"")"
 check_eq "代理：不支持的类型被拒" 1 "$(lib "proxy_parse 'x|vmess|h|1'; echo \$?")"
 bash "$OCM" nosuch >/dev/null 2>&1; check_eq "未知命令退出码 2" 2 $?
+settings 'ACCOUNT=1'; S0=$(lib 'settings_load; show_summary' | wc -l)
+settings 'ACCOUNT=1' 'OC_EXTRA=--os=win\ --cookie=LEAK'; OUT=$(lib 'settings_load; show_summary')
+check_eq "启动摘要：填了附加参数才多一行" $((S0+1)) "$(wc -l <<<"$OUT")"
+check_has "启动摘要：显示附加参数" "--os=win" "$OUT"
+check_lacks "启动摘要：附加参数里的凭据打码" LEAK "$OUT"
 finish

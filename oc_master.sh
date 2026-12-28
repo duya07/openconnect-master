@@ -1817,7 +1817,7 @@ dns_fast_apply() {
 # 每次重连前看网关域名是否换了地址（只有断线保护开着时才需要：那时地址写死在防火墙例外和 --resolve 里）。
 # 旧地址仍在解析结果里、或暂时解析不到，就保持不变。先放行新地址再删旧例外，中间不留空档
 gw_refresh() {
-  [ "${CFG[MODE]}" = netns ] && [ -n "$GW_IP" ] || return 0
+  [ "${CFG[MODE]}" = netns ] && [[ "${CFG[KILL_SWITCH]}" =~ ^(on|proxy)$ ]] && [ -n "$GW_IP" ] || return 0
   local all new; local -a NSX=("$IP_CMD" netns exec "$NETNS_NAME")
   all=$(timeout 5 getent ahostsv4 "$GW_NAME" 2>/dev/null | awk '{print $1}')
   [ -n "$all" ] || return 0
@@ -2202,7 +2202,7 @@ show_summary() {
   printf '    %-14s %s\n' "${SET_TITLE[AUTO_RECONNECT]}" "$(cfg_label AUTO_RECONNECT)"
   printf '    %-14s %s\n' "${SET_TITLE[SESSION_RESTART]}" "$(cfg_label SESSION_RESTART)"
   [ "${CFG[MTU]}" != auto ] && printf '    %-14s %s\n' "MTU" "${CFG[MTU]}"
-  [ -n "$(cfg_label OC_EXTRA)" ] && printf '    %-14s %s\n' "附加参数" "$(cfg_label OC_EXTRA)"
+  [ -n "${CFG[OC_EXTRA]}" ] && printf '    %-14s %s\n' "附加参数" "$(cfg_label OC_EXTRA)"
   return 0
 }
 
@@ -2459,7 +2459,7 @@ cmd_status() {
     read -r st wsince rest < "$WATCH_LIB/current"
     local el; if el=$(egress_line); then printf '诊断判定  : %s\n' "$el"
     else
-    printf '诊断判定  : %s（已持续 %s）\n' "$st" "$(fmt_dur $(( $(now_s) - wsince )))"
+      printf '诊断判定  : %s（已持续 %s）\n' "$st" "$(fmt_dur $(( $(now_s) - wsince )))"
       case "$st $rest" in "UP "*" chk=none"*) [ "${CFG[EGRESS_CHECK]}" != auto ] || echo "            此 VPN 只接管部分网段，不检查公网出口。" ;; esac
     fi
     local eg; eg=$(grep -o ' eg=[0-9.]*' "$SAMPLES" 2>/dev/null | tail -n1 | cut -d= -f2 || true)
