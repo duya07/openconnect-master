@@ -16,6 +16,8 @@ settings 'ACCOUNT=1'; T=$(($(date +%s)-300)); echo "$T 1 $((T+90)) 0 0 no-egress
 scene up on "DEGRADED $T x"
 check_has "在线、出口不通：ocm status 说明" "$SAY" "$ST"
 check_has "在线、出口不通：主菜单说明" "$SAY" "$MENU"
+if is_zh; then P1="查原因：ocm doctor"; P2="查原因：菜单 12"; else P1="find out why: ocm doctor"; P2="find out why: menu 12"; fi
+check_has "在线、出口不通：ocm status 指向体检" "$P1" "$ST"; check_has "在线、出口不通：主菜单指向体检" "$P2" "$MENU"
 scene reconnecting on "DOWN $T x"
 check_lacks "软重连中（openconnect 已退出）：ocm status 不说已登录" "$SAY" "$ST"
 check_lacks "软重连中：主菜单不说已登录" "$SAY" "$MENU"

@@ -196,6 +196,7 @@ ocm start [options]      Start with the saved settings; options affect this run 
     --kill-switch on|off|proxy  --fallback NAME|auto  --dns fast|system  --mtu N|auto  --oc-args "…"  --save  -i
 ocm stop | restart [options] | status [-v]
 ocm log report [days] [--full] | log tail | log snapshot [label] | log mark <text>
+ocm doctor                        # checkup: what is wrong and what to do (changes nothing)
 ocm heal on|off|status
 ocm config list [-v] | get KEY | set KEY VALUE
 ocm accounts
@@ -205,6 +206,30 @@ ocm -V | -h
 ```
 
 Exit codes: `0` success, `1` failure, `2` usage error, `3` already running / state conflict, `4` logged in to the VPN but no internet access (the VPN stays up in the background; retries continue if both the diagnostic service and auto-reconnect are on).
+
+### 🔍 Look Here First When It Fails
+
+```bash
+ocm doctor        # needs root; also option 12 in the main menu
+```
+
+It checks the configuration, dependencies, network, gateway, port, forwarding and the VPN itself, one line each, with what to do below every problem. It changes nothing, shows no passwords and finishes within 30 seconds. For example, when the VPN logs in but has no internet:
+
+```text
+❌ The VPN resolves names but cannot reach
+   the internet: maybe campus-only access,
+   or the account permissions changed.
+   → Internal network only? Set
+     [Egress check] to [Extra probe URL only]
+     and enter an internal site, or set it
+     to [Do not check].
+✅ systemd: fine
+✅ Dependencies: complete
+…
+Problems: 1, warnings: 0.
+```
+
+The exit code is 1 when there is any ❌, and 0 with only ⚠️ or no findings at all.
 
 ### 🔁 How Auto-Reconnect Works
 
@@ -416,6 +441,8 @@ ip netns exec ocm_vpn_space ss -lntp            # gost listens inside the netns
 
 ## 🐛 Troubleshooting
 
+Run `ocm doctor` first; it points out most problems directly, see [Look Here First When It Fails](#-look-here-first-when-it-fails). If that does not help, read on.
+
 1. **VPN Connection Failed**
    - Check the stage with `ocm status -v`; the full startup output is in `/var/log/oc-master/launch/`
    - Stage shows `failed:auth`: wrong or rejected username/password; after verifying, run `ocm start` again (auto-reconnect has been paused to keep the account from being locked)
@@ -446,6 +473,7 @@ ip netns exec ocm_vpn_space ss -lntp            # gost listens inside the netns
 - ✨ **New**: the proxy port in Netns mode accepts both SOCKS5 and HTTP with the same username and password, also while a fallback proxy is in use (requires gost v3)
 - ✨ **New**: the [Manage VPN Accounts] menu can edit accounts and set the default, marked with `★` in the list. When editing, Enter keeps a value; the password is neither shown nor passed in process arguments. **Menu numbers changed**: delete moved from 2 to 4, back from 3 to 0
 - ✨ **New**: `ocm log report` starts with a conclusion (time online, drops, reconnects, common causes, one piece of advice) and keeps only the latest 10 entries per list; `--full` prints the full report as before. A wrong argument shows the usage and returns 2
+- ✨ **New**: `ocm doctor` (main menu 12) checks configuration, dependencies, network, gateway, port, forwarding and the VPN, and says what is wrong and what to do; when the VPN logs in but has no internet it tells DNS failures from a missing egress. It changes nothing
 - 🔧 **Fixed**: after a stop followed right away by a start, the duration on the status page kept counting from the previous session. It now counts from the new one
 - 🔧 **Changed**: fallback proxies need gost v3. With v2 installed, `ocm proxy test` and the pre-start check now say so instead of "gost cannot parse this proxy"
 - 🔒 **Security**: `iptables` forwarding rules left behind by an abnormal exit could not be removed once the state file was lost, so other machines might still reach the proxy after switching to "local only". Leftovers are now removed by target address on every start; rules of other programs are untouched

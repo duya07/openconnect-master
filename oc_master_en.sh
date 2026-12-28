@@ -2685,7 +2685,7 @@ cmd_status() {
   fi
   if [ -r "$WATCH_LIB/current" ]; then
     read -r st wsince rest < "$WATCH_LIB/current"
-    local el; if el=$(egress_line); then printf 'Diagnosis : %s\n' "$el"
+    local el; if el=$(egress_line); then printf 'Diagnosis : %s\n' "$el"; echo "            find out why: ocm doctor"
     else
       printf 'Diag verdict: %s (for %s)\n' "$st" "$(fmt_dur $(( $(now_s) - wsince )))"
       case "$st $rest" in "UP "*" chk=none"*) [ "${CFG[EGRESS_CHECK]}" != auto ] || echo "            This VPN only takes some networks; the internet egress is not checked." ;; esac
@@ -3700,7 +3700,7 @@ show_status() {
     if [ -r "$WATCH_LIB/current" ]; then
       local st ws rest eg; read -r st ws rest < "$WATCH_LIB/current"
       eg=$(grep -o ' eg=[0-9.]*' "$SAMPLES" 2>/dev/null | tail -n1 | cut -d= -f2 || true)
-      local el; if el=$(egress_line $'\n      '); then echo -e "    ${C_YELLOW}${el}${C_RESET}"; else
+      local el; if el=$(egress_line $'\n      '); then echo -e "    ${C_YELLOW}${el}${C_RESET}"; echo "      find out why: menu 12"; else
       echo -e "    ${C_BOLD}Diagnosis:${C_RESET} ${st} ($(fmt_dur $(( $(now_s) - ws ))))${eg:+   last egress ${eg}}"
       case "$st $rest" in "UP "*" chk=none"*) [ "${CFG[EGRESS_CHECK]}" != auto ] || echo -e "    This VPN only takes some networks;\n    the internet egress is not checked." ;; esac
       fi
@@ -3758,9 +3758,10 @@ main_menu() {
   echo -e "  9) 🧪 ${C_CYAN}Test Netns IPv6 connectivity${C_RESET}"
   echo -e " 10) 🧹 Uninstall"
   echo -e " 11) 🔀 Manage fallback proxies (backup egress for the kill switch)"
+  echo -e " 12) 🔍 Checkup: look here first when it fails"
   echo -e "  0) 🚪 Exit"
   echo
-  read -rp "Please select [0-11]: " c || { echo; log_info "Standard input ended, exiting."; exit 0; }
+  read -rp "Please select [0-12]: " c || { echo; log_info "Standard input ended, exiting."; exit 0; }
   case "$c" in
     1) OVR=(); cmd_start 1 || true ;;
     2) OVR=(); cmd_start 1 1 || true ;;
@@ -3773,12 +3774,272 @@ main_menu() {
     9) if [ -f "$STATE_FILE" ] && grep -q "MODE=netns" "$STATE_FILE"; then test_netns_ipv6 || true; else log_err "Netns mode is not running, cannot test"; fi ;;
     10) uninstall; exit 0 ;;
     11) manage_proxies ;;
+    12) cmd_doctor || true ;;
     0) exit 0 ;;
     *) log_err "Invalid option '$c'" ;;
   esac
-  [[ "$c" =~ ^([1-3]|8|9)$ ]] && _pause "Press any key to return to the main menu..."
+  [[ "$c" =~ ^([1-3]|8|9|12)$ ]] && _pause "Press any key to return to the main menu..."
   return 0
 }
+
+# ============================================================================
+#  Checkup (ocm doctor)
+# ----------------------------------------------------------------------------
+#  Read-only: installs nothing, creates and writes nothing, starts and stops nothing. So is_vpn_running (removes a broken PID file) and
+#  _check_port_free / start_preflight (install packages) are off limits. The three slow checks (egress, gateway, fallback proxies) run at the same time, each with a time limit, 30 seconds at most in total.
+# ============================================================================
+# The check functions report one item with this. $1=E problem / W warning / O fine / N just information $2=text $3=what to do (optional). A \v in the text marks a line break
+_doc() { printf '%s\t%s\t%s\n' "$1" "$2" "${3:-}"; }
+_doc_show() {
+  local lv text hint
+  while IFS=$'\t' read -r lv text hint; do
+    case "$lv" in
+      E) DOC_E=$((DOC_E+1)); printf '%b❌ %b' "$C_RED" "$C_RESET" ;; W) DOC_W=$((DOC_W+1)); printf '%b⚠️  %b' "$C_YELLOW" "$C_RESET" ;;
+      O) printf '✅ ' ;; *) printf '➖ ' ;;
+    esac
+    printf '%s\n' "${text//\\v/$'\n'   }"
+    [ -z "$hint" ] || printf '   → %s\n' "${hint//\\v/$'\n'     }"
+  done
+}
+_doc_oc_alive() { local p; p=$(cat "$PID_FILE" 2>/dev/null); [[ "$p" =~ ^[0-9]+$ ]] && [ "$(cat "/proc/$p/comm" 2>/dev/null)" = openconnect ]; }
+_doc_tcp() { timeout "$3" bash -c '> "/dev/tcp/$0/$1"' "$1" "$2" 2>/dev/null; }   # host port max-seconds (including the lookup)
+# Name of a listener on the port that is not ours; returns 1 if there is none. $1=port $2=only this address (omitted = any)
+_doc_holder() {
+  local l p a f; f=" sport = :$1"
+  while IFS= read -r l; do
+    a=$(awk '{print $4}' <<<"$l"); a=${a%:*}
+    if [ -n "${2:-}" ]; then case "$a" in "$2"|0.0.0.0|\*|"[::]") ;; *) continue ;; esac; fi
+    p=$(grep -o 'pid=[0-9]*' <<<"$l" | head -n1 | cut -d= -f2)
+    if [ $DOC_RUN = 1 ] && [ -n "$p" ]; then
+      [ "$(cat "/proc/$p/comm" 2>/dev/null)" != ocproxy ] || continue
+      if _is_socat "$p" && grep -qE "^$p( |\$)" "$SOCAT_PID_FILE" "$SOCAT_PID_FILE_V6" 2>/dev/null; then continue; fi
+    fi
+    a=$(cat "/proc/${p:-0}/comm" 2>/dev/null); echo "${a:-unknown program}"; return 0
+  done < <(ss -Hlntp "$f" 2>/dev/null)
+  return 1
+}
+_doc_vpn() {
+  local ph why kind d=0 at="" p1 p2 dns=0 tcp=0; local -a in=()
+  ph=$(get_phase)
+  if [ $DOC_RUN = 0 ]; then
+    if _doc_oc_alive; then _doc W "VPN: an openconnect not managed by ocm is running" "clean up with ocm stop, then ocm start"
+    else _doc N "VPN: not running"; fi
+    case "$ph" in
+      failed:auth) _doc W "Last stop: username or password rejected" "check it in [Manage VPN Accounts],\vthen start" ;;
+      failed:*)
+        case "${ph#failed:}" in
+          account) why="cannot read the account" ;; netns) why="cannot create the netns" ;; kill-switch) why="kill switch setup failed" ;;
+          routes) why="SSH protection routes failed" ;; proxy) why="the proxy did not start" ;; *) why=${ph#failed:} ;;
+        esac
+        # no run.conf = not started by hand but at boot
+        if [ -f "$RUN_PROFILE" ]; then _doc W "Last stop: start failed\v($why)" "full output:\v$LAUNCH_DIR/"
+        else _doc W "Last stop: auto-connect at boot failed\v($why)" "full output:\v$LAUNCH_DIR/"; fi ;;
+    esac
+    return 0
+  fi
+  case "$ph" in
+    up) ;;
+    reconnecting) _doc W "VPN: reconnecting" "watch it: ocm log tail"; return 0 ;;
+    stopping) _doc W "VPN: stopping"; return 0 ;;
+    *) _doc W "VPN: connecting, not up yet" "watch it: ocm log tail"; return 0 ;;
+  esac
+  if _tun_default "$ST_MODE"; then d=1; fi
+  kind=$(egress_kind "$ST_MODE" $d)
+  if [ "$kind" = none ]; then
+    if [ "${CFG[EGRESS_CHECK]}" = auto ]; then _doc O "VPN: connected (split tunnel, internet\vnot checked)"
+    else _doc O "VPN: connected (internet check is off)"; fi
+    return 0
+  fi
+  [ "$ST_MODE" = default ] || at="$(probe_addr "$L_UP"):$ST_PORT"
+  if egress_probe "$kind" "$at" "$ST_USER" "$ST_PASS" 5 $(($(now_s) + 9)); then
+    if [ "$kind" = extra ]; then _doc O "VPN: connected, the extra URL works"; else _doc O "VPN: connected, internet works"; fi
+    return 0
+  fi
+  if [ "$kind" = extra ]; then _doc E "VPN: connected, but the extra URL fails" "check that the site itself works; change it\vin Settings → [Extra probe URL]"; return 0; fi
+  if [ "$ST_MODE" = ocproxy ]; then _doc E "VPN: connected, but no internet" "$DOC_INTRA"; return 0; fi
+  # Inside the tunnel, try a lookup and a direct connection separately to tell where it is stuck. dns only: the nss resolve module would bypass the namespace and ask the host
+  [ "$ST_MODE" != netns ] || in=("$IP_CMD" netns exec "$NETNS_NAME")
+  timeout 5 "${in[@]}" getent -s hosts:dns ahostsv4 www.gstatic.com >/dev/null 2>&1 & p1=$!
+  timeout 5 "${in[@]}" bash -c '> /dev/tcp/1.1.1.1/443' >/dev/null 2>&1 & p2=$!
+  if wait $p1; then dns=1; fi
+  if wait $p2; then tcp=1; fi
+  case "$dns$tcp" in
+    10) _doc E "The VPN resolves names but cannot reach\vthe internet: maybe campus-only access,\vor the account permissions changed." "$DOC_INTRA" ;;
+    01) _doc E "The VPN has internet, but DNS lookups fail." "maybe the DNS servers from the VPN;\vtry ocm restart first" ;;
+    00) _doc E "The VPN provides no internet access." "$DOC_INTRA" ;;
+    *) if [ "$EG_CODE" = 000 ]; then _doc E "The VPN itself has internet, but access\vthrough the proxy fails." "try ocm restart"
+       else _doc E "The VPN reaches the internet, but the test\vpage returned $EG_CODE: maybe a web login\vis required first."; fi ;;
+  esac
+}
+_doc_systemd() {
+  if ! command -v systemctl >/dev/null 2>&1 || ! [ -d /run/systemd/system ]; then _doc E "systemd: not in use here, the VPN cannot\vstart"
+  elif ! [ -f "$UNIT_DIR/$SVC_MAIN" ]; then _doc W "systemd: the units are not installed yet" "installed automatically on first start"
+  else _doc O "systemd: fine"; fi
+}
+_doc_deps() {
+  local miss="" c bad=0; local -a need=(openconnect)
+  case "$DOC_MODE" in
+    netns) need+=(iptables gost); [ "${CFG[FORWARDER]}" != socat ] || need+=(socat) ;;
+    ocproxy) need+=(ocproxy) ;; default) need+=(at) ;;
+  esac
+  for c in "${need[@]}" ss; do command -v "$c" >/dev/null 2>&1 || miss="$miss $c"; done
+  [ -z "$miss" ] || { bad=1; _doc W "Dependencies: missing$miss" "installed automatically on start"; }
+  command -v curl >/dev/null 2>&1 || { bad=1; _doc W "Dependencies: curl is missing, the\vinternet check cannot run" "install curl with the package manager"; }
+  if [ "$DOC_MODE" = netns ] && _gost_old; then
+    bad=1
+    if [ "${CFG[KILL_SWITCH]}" = proxy ]; then _doc W "Fallback proxies need gost v3, but v2 is\vinstalled; the proxy will simply fail\vwhile the VPN is down." "$DOC_GOST"
+    else _doc W "Dependencies: gost is v2: no HTTP proxy,\vand the proxy password shows up in the\vprocess arguments" "$DOC_GOST"; fi
+  fi
+  [ $bad = 1 ] || _doc O "Dependencies: complete"
+}
+_doc_perm() { # file label -> warns and returns 0 when the mode is not 600
+  local m; m=$(stat -Lc %a "$1" 2>/dev/null) || return 1
+  [ "$m" != 600 ] || return 1
+  _doc W "$2: file mode is $m, should be 600" "chmod 600 $1"
+}
+_doc_accounts() {
+  local n=0 no=0 bad="" l d u p h pr
+  while IFS= read -r l || [ -n "$l" ]; do
+    no=$((no+1)); l=${l%$'\r'}; ! [[ "$l" =~ ^[[:space:]]*(#|$) ]] || continue
+    n=$((n+1)); IFS='|' read -r d u p h _ pr <<<"$l"
+    if [ -z "$u" ] || [ -z "$p" ] || [ -z "$h" ]; then bad="$bad, $no"; continue; fi
+    case "$pr" in ""|anyconnect|pulse|nc|gp|fortinet|array) ;; *) bad="$bad, $no" ;; esac
+  done < <(cat "$ACCOUNTS_FILE" 2>/dev/null)
+  if [ $n = 0 ]; then _doc E "Accounts: none yet" "add one in main menu 6"; return 0; fi
+  if [ -n "$bad" ]; then _doc E "Accounts: bad format in line ${bad#, }" "format of each line:\vname|user|password|host|group|protocol"
+  else _doc O "Accounts: $n, default $(account_field "${CFG[ACCOUNT]}" 1 || echo "?")"; fi
+  _doc_perm "$ACCOUNTS_FILE" "Accounts"; return 0
+}
+_doc_settings() {
+  local k why bad=0 C_RED="" C_RESET=""
+  for k in "${SET_KEYS[@]}" SOCKS_USER SOCKS_PASS; do
+    case "$k" in SOCKS_AUTH) continue ;; ACCOUNT) [ "$(accounts_count)" -gt 0 ] || continue ;; esac
+    why=$(settings_validate "$k" "${CFG[$k]}" 2>&1) && continue
+    bad=1; _doc E "Settings: bad value for\v${SET_TITLE[$k]:-$k}" "${why#*] }"
+  done
+  _doc_perm "$SETTINGS_FILE" "Settings" || [ $bad = 1 ] || _doc O "Settings: fine"
+}
+_doc_route() {
+  local r; r=$("$IP_CMD" -4 route show default 2>/dev/null | head -n1)
+  if [ -n "$r" ]; then _doc O "Default route: present"
+  else _doc E "Default route: none, this machine has no\vnetwork" "check the network setup: ip route"; fi
+}
+_doc_gateway() {
+  local idx h port=443
+  idx=$(sed -n 's/^ACCOUNT_INDEX=//p' "$STATE_FILE" 2>/dev/null)
+  if [ $DOC_RUN = 1 ] && [[ "$idx" =~ ^[0-9]+$ ]]; then idx=$((idx+1)); else idx=${CFG[ACCOUNT]}; fi
+  h=$(account_field "$idx" 4 2>/dev/null); h=${h#*://}; h=${h%%/*}; h=${h##*@}
+  if [[ "$h" =~ ^([^:]+):([0-9]{1,5})$ ]]; then h=${BASH_REMATCH[1]}; port=${BASH_REMATCH[2]}; fi
+  [ -n "$h" ] || return 0
+  if ! timeout 5 getent ahosts "$h" >/dev/null 2>&1; then _doc E "Gateway: cannot resolve $h" "check the host name and the local DNS"
+  elif ! _doc_tcp "$h" "$port" 5; then _doc E "Gateway: cannot connect to $h" "the gateway may be down, or the local\vnetwork is broken"
+  else _doc O "Gateway: $h is reachable"; fi
+}
+_doc_dns() {
+  [ "$DOC_MODE" = netns ] || return 0
+  # same sources and criteria as netns_write_resolv
+  if { cat /etc/resolv.conf /run/systemd/resolve/resolv.conf 2>/dev/null || true; } | awk '$1=="nameserver" { a=$2; gsub(/[][]/, "", a); if (a!="" && a !~ /^127\./ && a !~ /^::1(%|$)/) n++ } END { exit !n }'; then _doc O "DNS: fine"
+  else _doc W "DNS: only loopback servers and no usable\vupstream; the netns will use 8.8.8.8"; fi
+}
+_doc_port() {
+  local who; [ "$DOC_MODE" != default ] && command -v ss >/dev/null 2>&1 && settings_validate SOCKS_PORT "$DOC_PORT" >/dev/null 2>&1 || return 0
+  # while running, the listen address item tells which address is taken
+  if { [ $DOC_RUN = 0 ] || [ "$ST_HAVE" = 0 ]; } && who=$(_doc_holder "$DOC_PORT"); then _doc E "Port: $DOC_PORT is taken by another\vprogram ($who)" "stop it, or change [Proxy port]\vin Settings"
+  elif [ $DOC_RUN = 1 ] && [ "$ST_HAVE" = 1 ]; then _doc O "Port: $DOC_PORT is in use by ocm"
+  else _doc O "Port: $DOC_PORT is free"; fi
+}
+_doc_listen() {
+  local a who bad=0 want=${CFG[LISTEN]} user=${CFG[SOCKS_USER]}; local -a as=()
+  [ "$DOC_MODE" = netns ] || return 0
+  if [ $DOC_RUN = 1 ] && [ "$ST_HAVE" = 1 ]; then want=$L_ADDR; user=$ST_USER; fi
+  want=$(listen_norm "$want" 2>/dev/null) || return 0   # a bad value was already reported under Settings
+  IFS=',' read -r -a as <<<"$want"
+  for a in "${as[@]}"; do
+    if ! _addr_here "$a"; then bad=1; _doc W "Listen address: $a is not on this\vhost yet; it is added once it appears."
+    elif [ $DOC_RUN = 1 ] && [ "$(get_phase)" = up ] && [[ ",$L_UP," != *",$a,"* ]]; then
+      bad=1
+      if who=$(_doc_holder "$ST_PORT" "$a"); then _doc E "Listen address: port $ST_PORT on $a\vis taken by another program ($who)." "stop it; ocm listens again within 30 s"
+      else _doc W "Listen address: $a\vis not listening yet" "added within 30 s, check again shortly"; fi
+    fi
+    [ -z "$user" ] || continue
+    if [ "$a" = 0.0.0.0 ]; then bad=1; _doc W "Listen address: open on all interfaces\vwithout a password, anyone can use it." "set [Proxy authentication] in Settings"
+    elif _ip_public "$a"; then bad=1; _doc W "Listen address: $a is public\vand has no password, anyone can use it." "set [Proxy authentication] in Settings"; fi
+  done
+  [ $bad = 1 ] || _doc O "Listen address: fine"
+}
+_doc_forward() {
+  local r; [ $DOC_RUN = 1 ] && [ "$DOC_MODE" = netns ] && [ "$(get_phase)" = up ] || return 0
+  r=$(timeout 5 "$IPTABLES_CMD" -w 3 -S FORWARD 2>/dev/null) || return 0
+  if grep -q '^-P FORWARD DROP' <<<"$r" && ! { grep -E -- '--comment "?ocm-netns"?( |$)' <<<"$r" | grep -q -- "-i $VETH_HOST " && grep -E -- '--comment "?ocm-netns"?( |$)' <<<"$r" | grep -q -- "-o $VETH_HOST "; }; then
+    _doc E "Forwarding: the firewall drops forwarded\vtraffic and the ocm rules are gone" "add them again: ocm restart"
+  else _doc O "Forwarding: fine"; fi
+}
+_doc_fallback() {
+  local l no=0 n=0 ok bad="" h want=${CFG[FALLBACK_PROXY]:-auto}; local -a t=()
+  [ "$DOC_MODE" = netns ] && [ "${CFG[KILL_SWITCH]}" = proxy ] || return 0
+  while IFS= read -r l || [ -n "$l" ]; do
+    no=$((no+1)); l=${l%$'\r'}; ! [[ "$l" =~ ^[[:space:]]*(#|$) ]] || continue
+    n=$((n+1)); proxy_parse "$l" || { bad="$bad, $no"; continue; }
+    [ "$want" = auto ] || [ "$P_NAME" = "$want" ] || continue
+    h=$P_HOST; case "${h,,}" in localhost|127.*) if [ $DOC_RUN = 1 ]; then h=$VETH_HOST_IP; fi ;; esac
+    t+=("$h $P_PORT")
+  done < <(cat "$PROXIES_FILE" 2>/dev/null)
+  if [ $n = 0 ]; then _doc E "Fallback proxy: the list is empty" "add one: ocm proxy add"; return 0; fi
+  [ -z "$bad" ] || _doc W "Fallback proxy: bad format in line\v${bad#, }, skipped" "format: ocm proxy format"
+  [ ${#t[@]} -gt 0 ] || return 0
+  # Only checks that they accept connections, nothing is fetched through them. In parallel, 3 seconds each at most
+  ok=$( for l in "${t[@]}"; do { ! _doc_tcp "${l% *}" "${l#* }" 3 || echo x; } & done; wait )
+  ok=$(grep -c x <<<"$ok")
+  if [ "$ok" = 0 ]; then _doc W "Fallback proxy: none is reachable" "test them: ocm proxy test"
+  else _doc O "Fallback proxy: $ok of ${#t[@]} reachable"; fi
+}
+_doc_shortcut() {
+  local t; t=$(readlink -f "$SHORTCUT_PATH" 2>/dev/null)
+  if [ -e "$SHORTCUT_PATH" ] && [ "$t" = "$SCRIPT_PATH" ]; then _doc O "ocm command: fine"
+  elif [ -e "$SHORTCUT_PATH" ]; then _doc W "ocm command: points to another file\v$t" "use this script:\vln -sfn $SCRIPT_PATH $SHORTCUT_PATH"
+  elif [ -L "$SHORTCUT_PATH" ]; then _doc W "ocm command: broken link, target is gone" "open the menu once to recreate it:\v$SCRIPT_PATH"
+  else _doc W "ocm command: missing" "open the menu once to create it:\v$SCRIPT_PATH"; fi
+}
+_doc_watch() {
+  local v
+  if [ "${CFG[WATCH]}" != on ]; then _doc N "Watcher: off in Settings, outages are not\vhandled automatically"; return 0; fi
+  [ -f "$UNIT_DIR/$SVC_WATCH" ] || return 0   # not installed yet: the systemd item says so
+  v=$(cat "$WATCH_VER_FILE" 2>/dev/null)
+  if ! systemctl is-active --quiet "$SVC_WATCH" 2>/dev/null; then _doc W "Watcher: enabled, but not running" "start it: ocm install-service"
+  elif [ "$v" != "$VERSION" ]; then _doc W "Watcher: still an old version (${v:-unknown})" "update it: ocm install-service"
+  else _doc O "Watcher: fine"; fi
+}
+_doc_disk() {
+  local d=$LOG_DIR m; while ! [ -d "$d" ]; do d=$(dirname "$d"); done
+  m=$(timeout 3 df -Pm "$d" 2>/dev/null | awk 'NR==2{print $4}'); [[ "$m" =~ ^[0-9]+$ ]] || return 0
+  if [ "$m" -lt 20 ]; then _doc E "Disk: only $m MB left for the logs" "free some space:\vdf -h $d"
+  elif [ "$m" -lt 200 ]; then _doc W "Disk: only $m MB left for the logs" "free some space:\vdf -h $d"
+  else _doc O "Disk: enough space"; fi
+}
+# Returns 0 = no problems (warnings are fine), 1 = problems or not root. Runs in a subshell, so the settings held by the menu stay untouched
+cmd_doctor() (
+  set +e
+  [ "$EUID" -eq 0 ] || { echo "The checkup needs root: sudo ocm doctor" >&2; exit 1; }
+  local f1 f2 f3
+  DOC_E=0; DOC_W=0; DOC_RUN=0
+  DOC_INTRA="Internal network only? Set\v[Egress check] to [Extra probe URL only]\vand enter an internal site, or set it\vto [Do not check]."
+  DOC_GOST="remove the old gost, the next start\vinstalls v3: $(command -v gost)"
+  settings_load; read_state
+  if svc_active; then DOC_RUN=1; fi
+  DOC_MODE=${CFG[MODE]}; DOC_PORT=${CFG[SOCKS_PORT]}
+  if [ $DOC_RUN = 1 ] && [ -n "$ST_MODE" ]; then DOC_MODE=$ST_MODE; DOC_PORT=${ST_PORT:-$DOC_PORT}; fi
+  ST_MODE=$DOC_MODE
+  exec {f1}< <(_doc_vpn) {f2}< <(_doc_gateway) {f3}< <(_doc_fallback)
+  _doc_show <&"$f1"
+  _doc_show < <(_doc_systemd; _doc_deps; _doc_accounts; _doc_settings; _doc_route)
+  _doc_show <&"$f2"
+  _doc_show < <(_doc_dns; _doc_port; _doc_listen; _doc_forward)
+  _doc_show <&"$f3"
+  _doc_show < <(_doc_shortcut; _doc_watch; _doc_disk)
+  echo
+  if [ $((DOC_E + DOC_W)) = 0 ]; then echo "No problems found."; else echo "Problems: $DOC_E, warnings: $DOC_W."; fi
+  [ $DOC_E = 0 ]
+)
 
 # ============================================================================
 #  Command line
@@ -3810,6 +4071,7 @@ Usage: ocm [command] [options]
   log tail                 follow events and openconnect output live
   log snapshot [tag]       save an incident snapshot now
   log mark <text>          put a mark into the event log
+  doctor                   checkup: configuration, network and VPN; what is wrong and what to do (changes nothing)
   heal on|off|status       auto reconnect switch
   config list [-v]         list all settings (-v adds descriptions)
   config get KEY           read one setting
@@ -3916,6 +4178,7 @@ main_entry() {
     stop)          cmd_stop ;;
     status)        shift; cmd_status "${1:-}" ;;
     log|logs)      shift; cmd_log "$@" ;;
+    doctor)        [ $# = 1 ] || { log_err "Usage: ocm doctor"; exit 2; }; cmd_doctor ;;
     heal)          shift; cmd_heal "$@" ;;
     config)        shift; cmd_config "$@" ;;
     accounts)      check_root; accounts_list ;;

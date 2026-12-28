@@ -2685,7 +2685,7 @@ cmd_status() {
   fi
   if [ -r "$WATCH_LIB/current" ]; then
     read -r st wsince rest < "$WATCH_LIB/current"
-    local el; if el=$(egress_line); then printf '诊断判定  : %s\n' "$el"
+    local el; if el=$(egress_line); then printf '诊断判定  : %s\n' "$el"; echo "            查原因：ocm doctor"
     else
       printf '诊断判定  : %s（已持续 %s）\n' "$st" "$(fmt_dur $(( $(now_s) - wsince )))"
       case "$st $rest" in "UP "*" chk=none"*) [ "${CFG[EGRESS_CHECK]}" != auto ] || echo "            此 VPN 只接管部分网段，不检查公网出口。" ;; esac
@@ -3700,7 +3700,7 @@ show_status() {
     if [ -r "$WATCH_LIB/current" ]; then
       local st ws rest eg; read -r st ws rest < "$WATCH_LIB/current"
       eg=$(grep -o ' eg=[0-9.]*' "$SAMPLES" 2>/dev/null | tail -n1 | cut -d= -f2 || true)
-      local el; if el=$(egress_line $'\n      '); then echo -e "    ${C_YELLOW}${el}${C_RESET}"; else
+      local el; if el=$(egress_line $'\n      '); then echo -e "    ${C_YELLOW}${el}${C_RESET}"; echo "      查原因：菜单 12"; else
       echo -e "    ${C_BOLD}诊断:${C_RESET} ${st}（$(fmt_dur $(( $(now_s) - ws )))）${eg:+   最近出口 ${eg}}"
       case "$st $rest" in "UP "*" chk=none"*) [ "${CFG[EGRESS_CHECK]}" != auto ] || echo -e "    此 VPN 只接管部分网段，不检查公网出口。" ;; esac
       fi
@@ -3758,9 +3758,10 @@ main_menu() {
   echo -e "  9) 🧪 ${C_CYAN}测试 Netns IPv6 连通性${C_RESET}"
   echo -e " 10) 🧹 卸载"
   echo -e " 11) 🔀 管理回落代理（断线保护的备用出口）"
+  echo -e " 12) 🔍 体检：连不上时先看这里"
   echo -e "  0) 🚪 退出"
   echo
-  read -rp "请选择 [0-11]: " c || { echo; log_info "标准输入已结束，退出。"; exit 0; }
+  read -rp "请选择 [0-12]: " c || { echo; log_info "标准输入已结束，退出。"; exit 0; }
   case "$c" in
     1) OVR=(); cmd_start 1 || true ;;
     2) OVR=(); cmd_start 1 1 || true ;;
@@ -3773,12 +3774,272 @@ main_menu() {
     9) if [ -f "$STATE_FILE" ] && grep -q "MODE=netns" "$STATE_FILE"; then test_netns_ipv6 || true; else log_err "Netns 模式未运行，无法测试"; fi ;;
     10) uninstall; exit 0 ;;
     11) manage_proxies ;;
+    12) cmd_doctor || true ;;
     0) exit 0 ;;
     *) log_err "无效选项 '$c'" ;;
   esac
-  [[ "$c" =~ ^([1-3]|8|9)$ ]] && _pause "按任意键返回主菜单..."
+  [[ "$c" =~ ^([1-3]|8|9|12)$ ]] && _pause "按任意键返回主菜单..."
   return 0
 }
+
+# ============================================================================
+#  体检（ocm doctor）
+# ----------------------------------------------------------------------------
+#  只读：不安装、不建目录、不写文件、不启停服务，所以不能用 is_vpn_running（会删坏掉的 PID 文件）和
+#  _check_port_free / start_preflight（会装包）。慢的三项（出口、网关、回落代理）同时跑，每项都有时限，总共不超过 30 秒。
+# ============================================================================
+# 检查函数用它报告一项。$1=E 问题 / W 提醒 / O 正常 / N 只是说明 $2=内容 $3=怎么办（可省略）。内容里的 \v 是换行处
+_doc() { printf '%s\t%s\t%s\n' "$1" "$2" "${3:-}"; }
+_doc_show() {
+  local lv text hint
+  while IFS=$'\t' read -r lv text hint; do
+    case "$lv" in
+      E) DOC_E=$((DOC_E+1)); printf '%b❌ %b' "$C_RED" "$C_RESET" ;; W) DOC_W=$((DOC_W+1)); printf '%b⚠️  %b' "$C_YELLOW" "$C_RESET" ;;
+      O) printf '✅ ' ;; *) printf '➖ ' ;;
+    esac
+    printf '%s\n' "${text//\\v/$'\n'   }"
+    [ -z "$hint" ] || printf '   → %s\n' "${hint//\\v/$'\n'     }"
+  done
+}
+_doc_oc_alive() { local p; p=$(cat "$PID_FILE" 2>/dev/null); [[ "$p" =~ ^[0-9]+$ ]] && [ "$(cat "/proc/$p/comm" 2>/dev/null)" = openconnect ]; }
+_doc_tcp() { timeout "$3" bash -c '> "/dev/tcp/$0/$1"' "$1" "$2" 2>/dev/null; }   # 主机 端口 最多几秒（含解析）
+# 端口上不属于本程序的监听进程（名字）；没有就返回 1。$1=端口 $2=只看这个地址（省略＝任意地址）
+_doc_holder() {
+  local l p a f; f=" sport = :$1"
+  while IFS= read -r l; do
+    a=$(awk '{print $4}' <<<"$l"); a=${a%:*}
+    if [ -n "${2:-}" ]; then case "$a" in "$2"|0.0.0.0|\*|"[::]") ;; *) continue ;; esac; fi
+    p=$(grep -o 'pid=[0-9]*' <<<"$l" | head -n1 | cut -d= -f2)
+    if [ $DOC_RUN = 1 ] && [ -n "$p" ]; then
+      [ "$(cat "/proc/$p/comm" 2>/dev/null)" != ocproxy ] || continue
+      if _is_socat "$p" && grep -qE "^$p( |\$)" "$SOCAT_PID_FILE" "$SOCAT_PID_FILE_V6" 2>/dev/null; then continue; fi
+    fi
+    a=$(cat "/proc/${p:-0}/comm" 2>/dev/null); echo "${a:-未知程序}"; return 0
+  done < <(ss -Hlntp "$f" 2>/dev/null)
+  return 1
+}
+_doc_vpn() {
+  local ph why kind d=0 at="" p1 p2 dns=0 tcp=0; local -a in=()
+  ph=$(get_phase)
+  if [ $DOC_RUN = 0 ]; then
+    if _doc_oc_alive; then _doc W "VPN：有不归 ocm 管的 openconnect 在运行" "先清理：ocm stop，再启动：ocm start"
+    else _doc N "VPN：没有运行"; fi
+    case "$ph" in
+      failed:auth) _doc W "上次停止：账号或密码被拒" "在「管理 VPN 账户」里核对后再启动" ;;
+      failed:*)
+        case "${ph#failed:}" in
+          account) why="账户读取失败" ;; netns) why="网络命名空间建不起来" ;; kill-switch) why="断线保护设置失败" ;;
+          routes) why="SSH 保护路由设置失败" ;; proxy) why="代理启动失败" ;; *) why=${ph#failed:} ;;
+        esac
+        # 没有 run.conf ＝不是人工启动，是开机自动连接
+        if [ -f "$RUN_PROFILE" ]; then _doc W "上次停止：启动失败（$why）" "完整输出在 $LAUNCH_DIR/"
+        else _doc W "上次停止：开机自动连接失败\v（$why）" "完整输出在 $LAUNCH_DIR/"; fi ;;
+    esac
+    return 0
+  fi
+  case "$ph" in
+    up) ;;
+    reconnecting) _doc W "VPN：正在重连" "看进展：ocm log tail"; return 0 ;;
+    stopping) _doc W "VPN：正在停止"; return 0 ;;
+    *) _doc W "VPN：正在连接，还没连上" "看进展：ocm log tail"; return 0 ;;
+  esac
+  if _tun_default "$ST_MODE"; then d=1; fi
+  kind=$(egress_kind "$ST_MODE" $d)
+  if [ "$kind" = none ]; then
+    if [ "${CFG[EGRESS_CHECK]}" = auto ]; then _doc O "VPN：已连接（只接管部分网段，不检查公网）"
+    else _doc O "VPN：已连接（按设置不检查公网）"; fi
+    return 0
+  fi
+  [ "$ST_MODE" = default ] || at="$(probe_addr "$L_UP"):$ST_PORT"
+  if egress_probe "$kind" "$at" "$ST_USER" "$ST_PASS" 5 $(($(now_s) + 9)); then
+    if [ "$kind" = extra ]; then _doc O "VPN：已连接，附加探测地址能访问"; else _doc O "VPN：已连接，能访问公网"; fi
+    return 0
+  fi
+  if [ "$kind" = extra ]; then _doc E "VPN：已连接，但附加探测地址访问不了" "先确认它本身能打开；要换地址：\v设置 →「额外探测 URL」"; return 0; fi
+  if [ "$ST_MODE" = ocproxy ]; then _doc E "VPN：已连接，但访问不了公网" "$DOC_INTRA"; return 0; fi
+  # 在隧道里分别试解析域名和直连，说清卡在哪。只用 dns 解析：nss 的 resolve 模块会绕过命名空间去问宿主
+  [ "$ST_MODE" != netns ] || in=("$IP_CMD" netns exec "$NETNS_NAME")
+  timeout 5 "${in[@]}" getent -s hosts:dns ahostsv4 www.gstatic.com >/dev/null 2>&1 & p1=$!
+  timeout 5 "${in[@]}" bash -c '> /dev/tcp/1.1.1.1/443' >/dev/null 2>&1 & p2=$!
+  if wait $p1; then dns=1; fi
+  if wait $p2; then tcp=1; fi
+  case "$dns$tcp" in
+    10) _doc E "VPN 能解析域名，但连不上公网：\v可能只允许访问校内，或账号权限变了。" "$DOC_INTRA" ;;
+    01) _doc E "VPN 能上网，但域名解析失败。" "可能是 VPN 下发的 DNS 有问题；先重启试试：\vocm restart" ;;
+    00) _doc E "VPN 没有给公网出口。" "$DOC_INTRA" ;;
+    *) if [ "$EG_CODE" = 000 ]; then _doc E "VPN 本身能上网，但经代理访问失败。" "重启试试：ocm restart"
+       else _doc E "VPN 能连公网，但测试网页返回 $EG_CODE：\v可能要先在网页上登录认证。"; fi ;;
+  esac
+}
+_doc_systemd() {
+  if ! command -v systemctl >/dev/null 2>&1 || ! [ -d /run/systemd/system ]; then _doc E "systemd：这台机器没在用，VPN 启动不了"
+  elif ! [ -f "$UNIT_DIR/$SVC_MAIN" ]; then _doc W "systemd：服务单元还没装" "第一次启动时会自动装"
+  else _doc O "systemd：正常"; fi
+}
+_doc_deps() {
+  local miss="" c bad=0; local -a need=(openconnect)
+  case "$DOC_MODE" in
+    netns) need+=(iptables gost); [ "${CFG[FORWARDER]}" != socat ] || need+=(socat) ;;
+    ocproxy) need+=(ocproxy) ;; default) need+=(at) ;;
+  esac
+  for c in "${need[@]}" ss; do command -v "$c" >/dev/null 2>&1 || miss="$miss $c"; done
+  [ -z "$miss" ] || { bad=1; _doc W "依赖：缺少$miss" "启动时会自动安装"; }
+  command -v curl >/dev/null 2>&1 || { bad=1; _doc W "依赖：缺少 curl，检查不了出口" "用系统的包管理器装上 curl"; }
+  if [ "$DOC_MODE" = netns ] && _gost_old; then
+    bad=1
+    if [ "${CFG[KILL_SWITCH]}" = proxy ]; then _doc W "回落代理需要 gost v3，当前是 v2；\v掉线期间代理会直接失败。" "$DOC_GOST"
+    else _doc W "依赖：gost 是 v2，不支持 HTTP 代理，\v代理密码也会出现在进程参数里" "$DOC_GOST"; fi
+  fi
+  [ $bad = 1 ] || _doc O "依赖：齐全"
+}
+_doc_perm() { # 文件 名称 → 权限不是 600 时提醒并返回 0
+  local m; m=$(stat -Lc %a "$1" 2>/dev/null) || return 1
+  [ "$m" != 600 ] || return 1
+  _doc W "$2：文件权限是 $m，应该是 600" "chmod 600 $1"
+}
+_doc_accounts() {
+  local n=0 no=0 bad="" l d u p h pr
+  while IFS= read -r l || [ -n "$l" ]; do
+    no=$((no+1)); l=${l%$'\r'}; ! [[ "$l" =~ ^[[:space:]]*(#|$) ]] || continue
+    n=$((n+1)); IFS='|' read -r d u p h _ pr <<<"$l"
+    if [ -z "$u" ] || [ -z "$p" ] || [ -z "$h" ]; then bad="$bad, $no"; continue; fi
+    case "$pr" in ""|anyconnect|pulse|nc|gp|fortinet|array) ;; *) bad="$bad, $no" ;; esac
+  done < <(cat "$ACCOUNTS_FILE" 2>/dev/null)
+  if [ $n = 0 ]; then _doc E "账户：还没有账户" "在主菜单 6「管理 VPN 账户」里添加"; return 0; fi
+  if [ -n "$bad" ]; then _doc E "账户：第 ${bad#, } 行格式不对" "每行的格式：\v显示名|用户名|密码|主机|认证组|协议"
+  else _doc O "账户：$n 个，默认 $(account_field "${CFG[ACCOUNT]}" 1 || echo "?")"; fi
+  _doc_perm "$ACCOUNTS_FILE" "账户"; return 0
+}
+_doc_settings() {
+  local k why bad=0 C_RED="" C_RESET=""
+  for k in "${SET_KEYS[@]}" SOCKS_USER SOCKS_PASS; do
+    case "$k" in SOCKS_AUTH) continue ;; ACCOUNT) [ "$(accounts_count)" -gt 0 ] || continue ;; esac
+    why=$(settings_validate "$k" "${CFG[$k]}" 2>&1) && continue
+    bad=1; _doc E "设置：${SET_TITLE[$k]:-$k} 的值不对" "${why#*] }"
+  done
+  _doc_perm "$SETTINGS_FILE" "设置" || [ $bad = 1 ] || _doc O "设置：正常"
+}
+_doc_route() {
+  local r; r=$("$IP_CMD" -4 route show default 2>/dev/null | head -n1)
+  if [ -n "$r" ]; then _doc O "默认路由：有"
+  else _doc E "默认路由：没有，这台机器上不了网" "检查网卡和网络设置：ip route"; fi
+}
+_doc_gateway() {
+  local idx h port=443
+  idx=$(sed -n 's/^ACCOUNT_INDEX=//p' "$STATE_FILE" 2>/dev/null)
+  if [ $DOC_RUN = 1 ] && [[ "$idx" =~ ^[0-9]+$ ]]; then idx=$((idx+1)); else idx=${CFG[ACCOUNT]}; fi
+  h=$(account_field "$idx" 4 2>/dev/null); h=${h#*://}; h=${h%%/*}; h=${h##*@}
+  if [[ "$h" =~ ^([^:]+):([0-9]{1,5})$ ]]; then h=${BASH_REMATCH[1]}; port=${BASH_REMATCH[2]}; fi
+  [ -n "$h" ] || return 0
+  if ! timeout 5 getent ahosts "$h" >/dev/null 2>&1; then _doc E "网关：解析不到 $h" "检查主机名有没有写错、本机 DNS 是否正常"
+  elif ! _doc_tcp "$h" "$port" 5; then _doc E "网关：$h 连不上" "可能是网关停了，或本机网络不通"
+  else _doc O "网关：$h 能连上"; fi
+}
+_doc_dns() {
+  [ "$DOC_MODE" = netns ] || return 0
+  # 和 netns_write_resolv 用同样的来源和判据
+  if { cat /etc/resolv.conf /run/systemd/resolve/resolv.conf 2>/dev/null || true; } | awk '$1=="nameserver" { a=$2; gsub(/[][]/, "", a); if (a!="" && a !~ /^127\./ && a !~ /^::1(%|$)/) n++ } END { exit !n }'; then _doc O "DNS：正常"
+  else _doc W "DNS：本机只有回环地址，没有可用的上游，\vNetns 里会用 8.8.8.8"; fi
+}
+_doc_port() {
+  local who; [ "$DOC_MODE" != default ] && command -v ss >/dev/null 2>&1 && settings_validate SOCKS_PORT "$DOC_PORT" >/dev/null 2>&1 || return 0
+  # 运行中看监听地址那一项：能分清是哪个地址被占
+  if { [ $DOC_RUN = 0 ] || [ "$ST_HAVE" = 0 ]; } && who=$(_doc_holder "$DOC_PORT"); then _doc E "端口：$DOC_PORT 被别的程序占用（$who）" "关掉它，或在设置里换「代理端口」"
+  elif [ $DOC_RUN = 1 ] && [ "$ST_HAVE" = 1 ]; then _doc O "端口：$DOC_PORT 正由 ocm 使用"
+  else _doc O "端口：$DOC_PORT 可用"; fi
+}
+_doc_listen() {
+  local a who bad=0 want=${CFG[LISTEN]} user=${CFG[SOCKS_USER]}; local -a as=()
+  [ "$DOC_MODE" = netns ] || return 0
+  if [ $DOC_RUN = 1 ] && [ "$ST_HAVE" = 1 ]; then want=$L_ADDR; user=$ST_USER; fi
+  want=$(listen_norm "$want" 2>/dev/null) || return 0   # 不合法的值已经在「设置」那一项报过
+  IFS=',' read -r -a as <<<"$want"
+  for a in "${as[@]}"; do
+    if ! _addr_here "$a"; then bad=1; _doc W "监听地址：$a 还没出现在本机，\v出现后自动补上。"
+    elif [ $DOC_RUN = 1 ] && [ "$(get_phase)" = up ] && [[ ",$L_UP," != *",$a,"* ]]; then
+      bad=1
+      if who=$(_doc_holder "$ST_PORT" "$a"); then _doc E "监听地址：$a 的端口 $ST_PORT\v被别的程序占用（$who）。" "关掉它，30 秒内会自动补上"
+      else _doc W "监听地址：$a 还没监听上" "30 秒内会自动补上，过一会再看"; fi
+    fi
+    [ -z "$user" ] || continue
+    if [ "$a" = 0.0.0.0 ]; then bad=1; _doc W "监听地址：对全部网卡开放且没有密码，\v任何人都能使用这个代理。" "在设置里填「代理认证」"
+    elif _ip_public "$a"; then bad=1; _doc W "监听地址：$a 是公网地址\v且没有设置密码，任何人都能使用这个代理。" "在设置里填「代理认证」"; fi
+  done
+  [ $bad = 1 ] || _doc O "监听地址：正常"
+}
+_doc_forward() {
+  local r; [ $DOC_RUN = 1 ] && [ "$DOC_MODE" = netns ] && [ "$(get_phase)" = up ] || return 0
+  r=$(timeout 5 "$IPTABLES_CMD" -w 3 -S FORWARD 2>/dev/null) || return 0
+  if grep -q '^-P FORWARD DROP' <<<"$r" && ! { grep -E -- '--comment "?ocm-netns"?( |$)' <<<"$r" | grep -q -- "-i $VETH_HOST " && grep -E -- '--comment "?ocm-netns"?( |$)' <<<"$r" | grep -q -- "-o $VETH_HOST "; }; then
+    _doc E "转发放行：防火墙默认拦截转发，\vocm 的放行规则不见了" "重新加上：ocm restart"
+  else _doc O "转发放行：正常"; fi
+}
+_doc_fallback() {
+  local l no=0 n=0 ok bad="" h want=${CFG[FALLBACK_PROXY]:-auto}; local -a t=()
+  [ "$DOC_MODE" = netns ] && [ "${CFG[KILL_SWITCH]}" = proxy ] || return 0
+  while IFS= read -r l || [ -n "$l" ]; do
+    no=$((no+1)); l=${l%$'\r'}; ! [[ "$l" =~ ^[[:space:]]*(#|$) ]] || continue
+    n=$((n+1)); proxy_parse "$l" || { bad="$bad, $no"; continue; }
+    [ "$want" = auto ] || [ "$P_NAME" = "$want" ] || continue
+    h=$P_HOST; case "${h,,}" in localhost|127.*) if [ $DOC_RUN = 1 ]; then h=$VETH_HOST_IP; fi ;; esac
+    t+=("$h $P_PORT")
+  done < <(cat "$PROXIES_FILE" 2>/dev/null)
+  if [ $n = 0 ]; then _doc E "回落代理：列表是空的" "添加：ocm proxy add"; return 0; fi
+  [ -z "$bad" ] || _doc W "回落代理：第 ${bad#, } 行格式不对，会被跳过" "格式说明：ocm proxy format"
+  [ ${#t[@]} -gt 0 ] || return 0
+  # 只看能不能连上，不经它访问外网。同时测，每个最多 3 秒
+  ok=$( for l in "${t[@]}"; do { ! _doc_tcp "${l% *}" "${l#* }" 3 || echo x; } & done; wait )
+  ok=$(grep -c x <<<"$ok")
+  if [ "$ok" = 0 ]; then _doc W "回落代理：一个都连不上" "逐个测试：ocm proxy test"
+  else _doc O "回落代理：${#t[@]} 个里有 $ok 个能连上"; fi
+}
+_doc_shortcut() {
+  local t; t=$(readlink -f "$SHORTCUT_PATH" 2>/dev/null)
+  if [ -e "$SHORTCUT_PATH" ] && [ "$t" = "$SCRIPT_PATH" ]; then _doc O "ocm 命令：正常"
+  elif [ -e "$SHORTCUT_PATH" ]; then _doc W "ocm 命令：指向别的文件 $t" "换成这个脚本：\vln -sfn $SCRIPT_PATH $SHORTCUT_PATH"
+  elif [ -L "$SHORTCUT_PATH" ]; then _doc W "ocm 命令：链接失效，原来的文件不在了" "打开一次菜单就会重建：\v$SCRIPT_PATH"
+  else _doc W "ocm 命令：不存在" "打开一次菜单就会创建：\v$SCRIPT_PATH"; fi
+}
+_doc_watch() {
+  local v
+  if [ "${CFG[WATCH]}" != on ]; then _doc N "观察服务：设置里关着，不会自动处理不通"; return 0; fi
+  [ -f "$UNIT_DIR/$SVC_WATCH" ] || return 0   # 还没装：systemd 那一项已经说了
+  v=$(cat "$WATCH_VER_FILE" 2>/dev/null)
+  if ! systemctl is-active --quiet "$SVC_WATCH" 2>/dev/null; then _doc W "观察服务：设为开，但没在运行" "启动它：ocm install-service"
+  elif [ "$v" != "$VERSION" ]; then _doc W "观察服务：还是旧版本（${v:-未知}）" "换成新版：ocm install-service"
+  else _doc O "观察服务：正常"; fi
+}
+_doc_disk() {
+  local d=$LOG_DIR m; while ! [ -d "$d" ]; do d=$(dirname "$d"); done
+  m=$(timeout 3 df -Pm "$d" 2>/dev/null | awk 'NR==2{print $4}'); [[ "$m" =~ ^[0-9]+$ ]] || return 0
+  if [ "$m" -lt 20 ]; then _doc E "磁盘：日志所在分区只剩 $m MB" "清理磁盘空间：df -h $d"
+  elif [ "$m" -lt 200 ]; then _doc W "磁盘：日志所在分区只剩 $m MB" "清理磁盘空间：df -h $d"
+  else _doc O "磁盘：够用"; fi
+}
+# 返回 0＝没有问题（可以有提醒），1＝有问题或没用 root。整个函数在子 shell 里跑，不影响菜单里的设置值
+cmd_doctor() (
+  set +e
+  [ "$EUID" -eq 0 ] || { echo "体检需要 root：sudo ocm doctor" >&2; exit 1; }
+  local f1 f2 f3
+  DOC_E=0; DOC_W=0; DOC_RUN=0
+  DOC_INTRA="只用内网的话，把「出口检查」设为\v「只看附加探测地址」，\v地址填一个内网网站；或设为「不检查」。"
+  DOC_GOST="删掉旧的 gost，下次启动会装 v3：\v$(command -v gost)"
+  settings_load; read_state
+  if svc_active; then DOC_RUN=1; fi
+  DOC_MODE=${CFG[MODE]}; DOC_PORT=${CFG[SOCKS_PORT]}
+  if [ $DOC_RUN = 1 ] && [ -n "$ST_MODE" ]; then DOC_MODE=$ST_MODE; DOC_PORT=${ST_PORT:-$DOC_PORT}; fi
+  ST_MODE=$DOC_MODE
+  exec {f1}< <(_doc_vpn) {f2}< <(_doc_gateway) {f3}< <(_doc_fallback)
+  _doc_show <&"$f1"
+  _doc_show < <(_doc_systemd; _doc_deps; _doc_accounts; _doc_settings; _doc_route)
+  _doc_show <&"$f2"
+  _doc_show < <(_doc_dns; _doc_port; _doc_listen; _doc_forward)
+  _doc_show <&"$f3"
+  _doc_show < <(_doc_shortcut; _doc_watch; _doc_disk)
+  echo
+  if [ $((DOC_E + DOC_W)) = 0 ]; then echo "没有发现问题。"; else echo "$DOC_E 个问题，$DOC_W 个提醒。"; fi
+  [ $DOC_E = 0 ]
+)
 
 # ============================================================================
 #  命令行
@@ -3810,6 +4071,7 @@ OpenConnect Master Manager v${VERSION}
   log tail                 实时跟踪事件与 openconnect 输出
   log snapshot [标签]      立即保存一份现场快照
   log mark <文字>          在事件日志里打标记
+  doctor                   体检：检查配置、网络和 VPN，指出问题和怎么办（只看不改）
   heal on|off|status       自动重连开关
   config list [-v]         列出全部设置（-v 附说明）
   config get KEY           读取一项
@@ -3916,6 +4178,7 @@ main_entry() {
     stop)          cmd_stop ;;
     status)        shift; cmd_status "${1:-}" ;;
     log|logs)      shift; cmd_log "$@" ;;
+    doctor)        [ $# = 1 ] || { log_err "用法：ocm doctor"; exit 2; }; cmd_doctor ;;
     heal)          shift; cmd_heal "$@" ;;
     config)        shift; cmd_config "$@" ;;
     accounts)      check_root; accounts_list ;;
