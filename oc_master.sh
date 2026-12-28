@@ -3011,8 +3011,8 @@ _watch_loop() {
   trap 'ev "WATCH stop pid=$$ (signal)"; exit 0' TERM INT
   ev "WATCH start v$VERSION pid=$$ interval=${INTERVAL}s fast=${FAST_INTERVAL}s/${FAST_WINDOW}s probe=$PROBE_URL"
 
-  local status="" since=0 fast_until=0 last_hb=0 t0 dt nap now bad_start=0 bad_since=0 bad_from=""
-  status="INIT"; since=$(now_s); last_hb=$since
+  local status="" since=0 hs=0 rp=0 fast_until=0 last_hb=0 t0 dt nap now bad_start=0 bad_since=0 bad_from=""
+  status="INIT"; since=$(now_s); last_hb=$since; hs=$since
   outage_load || true
   FORCE_EGRESS=1
   while :; do
@@ -3067,8 +3067,13 @@ _watch_loop() {
       [ "$new" = UP ] && BAD_STREAK=0
     fi
 
+    # 停止后马上又启动、中间没采到停止：状态没变，会话已经换了。先结算上一次会话，显示和记录用的时长（hs）从新会话起算；软重连看的 since 不动
+    rp=$(stat -c %Y "$RUN_PROFILE" 2>/dev/null || echo 0)
+    if [ "$rp" -gt "$hs" ] && [ "$rp" -le "$now" ] && [ "$status" != INIT ] && [ "$status" != STOPPED ]; then
+      ev "STATUS from=$status to=$status heal=0 held=$((rp - hs)) held_h=$(fmt_dur $((rp - hs))) reason=new-session oc=$S_OCPID"; hs=$rp
+    fi
     if [ "$new" != "$status" ]; then
-      local held=$((now - since)) heal=0
+      local held=$((now - hs)) heal=0
       # supervisor 正在重连期间的状态变化不算人工停止
       case "$(get_phase)" in reconnecting|connecting) heal=1;; esac
       ev "STATUS from=$status to=$new heal=$heal held=$held held_h=$(fmt_dur $held) session_age=$S_SESS session_age_h=$(fmt_dur "$S_SESS") session_pid=${OC_START_PID:--} reason=${REASON:-ok} oc=$S_OCPID tun=$S_TUN/$S_TUNST socks=$S_SOCKS gwtcp=$S_GWTCP"
@@ -3093,15 +3098,15 @@ _watch_loop() {
           ( sleep 2; f=$(snapshot "${status}-to-${new}"); ev "INCIDENT saved $f" ) &
         fi
       fi
-      status=$new; since=$now
+      status=$new; since=$now; hs=$now
     fi
 
     # --- 软重连：openconnect 还在，但代理持续不通 / 出口回落到宿主 ---
     # DEGRADED 的等待越来越长（见 outage_step）；出口变成本机（FALLBACK）仍是 20 秒后处理、两次至少隔 120 秒
-    local due=0 want="" req="" rp
+    local due=0 want="" req=""
     [ $BAD_STREAK -ge "$BAD_CONFIRM" ] || bad_start=$now
     # 故障期间用户重新 ocm start / restart 过：从头算起
-    rp=$(stat -c %Y "$RUN_PROFILE" 2>/dev/null || echo 0); [ $((OUT_START + OUT_REC)) = 0 ] || [ "$rp" -le $((OUT_START + OUT_REC)) ] || outage_clear
+    [ $((OUT_START + OUT_REC)) = 0 ] || [ "$rp" -le $((OUT_START + OUT_REC)) ] || outage_clear
     outage_step "$now" "$status" "$CAND" "$bad_start" "$REASON" && due=1
     if [ "${CFG[AUTO_RECONNECT]}" = on ] && [ "$S_OCPID" != "-" ] && [ "$(get_phase)" = up ] && svc_active; then
       if [ $due = 1 ]; then outage_kicked "$now"; req=pace; want="degraded-$((now - OUT_START))s:${REASON} n=$OUT_LEVEL next=$(fmt_dur $(( $(outage_due) - now )))"
@@ -3114,11 +3119,11 @@ _watch_loop() {
 
     # --- 写采样 ---
     [ "$LOW_DISK" = 0 ] && printf '%s\n' "$LINE" >> "$SAMPLES" 2>/dev/null
-    printf '%s %s %s\n' "$status" "$since" "$LINE" > "$WATCH_LIB/current" 2>/dev/null
+    printf '%s %s %s\n' "$status" "$hs" "$LINE" > "$WATCH_LIB/current" 2>/dev/null
 
     # --- 心跳、轮转、磁盘、跟随进程看护 ---
     if [ $((now - last_hb)) -ge "$HEARTBEAT_EVERY" ]; then
-      ev "HEARTBEAT status=$status for=$(fmt_dur $((now - since))) samples=$(stat -c%s "$SAMPLES" 2>/dev/null)B"
+      ev "HEARTBEAT status=$status for=$(fmt_dur $((now - hs))) samples=$(stat -c%s "$SAMPLES" 2>/dev/null)B"
       last_hb=$now
     fi
     rotate_file "$SAMPLES" "$KEEP_SAMPLES"

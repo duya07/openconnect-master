@@ -3011,8 +3011,8 @@ _watch_loop() {
   trap 'ev "WATCH stop pid=$$ (signal)"; exit 0' TERM INT
   ev "WATCH start v$VERSION pid=$$ interval=${INTERVAL}s fast=${FAST_INTERVAL}s/${FAST_WINDOW}s probe=$PROBE_URL"
 
-  local status="" since=0 fast_until=0 last_hb=0 t0 dt nap now bad_start=0 bad_since=0 bad_from=""
-  status="INIT"; since=$(now_s); last_hb=$since
+  local status="" since=0 hs=0 rp=0 fast_until=0 last_hb=0 t0 dt nap now bad_start=0 bad_since=0 bad_from=""
+  status="INIT"; since=$(now_s); last_hb=$since; hs=$since
   outage_load || true
   FORCE_EGRESS=1
   while :; do
@@ -3067,8 +3067,13 @@ _watch_loop() {
       [ "$new" = UP ] && BAD_STREAK=0
     fi
 
+    # Stopped and started again before a stopped sample was taken: same status, but a new session. Settle the previous one and count the reported duration (hs) from the new session; since, used by soft reconnects, stays as is
+    rp=$(stat -c %Y "$RUN_PROFILE" 2>/dev/null || echo 0)
+    if [ "$rp" -gt "$hs" ] && [ "$rp" -le "$now" ] && [ "$status" != INIT ] && [ "$status" != STOPPED ]; then
+      ev "STATUS from=$status to=$status heal=0 held=$((rp - hs)) held_h=$(fmt_dur $((rp - hs))) reason=new-session oc=$S_OCPID"; hs=$rp
+    fi
     if [ "$new" != "$status" ]; then
-      local held=$((now - since)) heal=0
+      local held=$((now - hs)) heal=0
       # State changes while the supervisor is reconnecting do not count as a manual stop
       case "$(get_phase)" in reconnecting|connecting) heal=1;; esac
       ev "STATUS from=$status to=$new heal=$heal held=$held held_h=$(fmt_dur $held) session_age=$S_SESS session_age_h=$(fmt_dur "$S_SESS") session_pid=${OC_START_PID:--} reason=${REASON:-ok} oc=$S_OCPID tun=$S_TUN/$S_TUNST socks=$S_SOCKS gwtcp=$S_GWTCP"
@@ -3093,15 +3098,15 @@ _watch_loop() {
           ( sleep 2; f=$(snapshot "${status}-to-${new}"); ev "INCIDENT saved $f" ) &
         fi
       fi
-      status=$new; since=$now
+      status=$new; since=$now; hs=$now
     fi
 
     # --- Soft reconnect: openconnect is still alive, but the proxy keeps failing / egress fell back to the host ---
     # DEGRADED waits grow (see outage_step); FALLBACK (egress is this host) is still handled after 20 seconds, at least 120 seconds apart
-    local due=0 want="" req="" rp
+    local due=0 want="" req=""
     [ $BAD_STREAK -ge "$BAD_CONFIRM" ] || bad_start=$now
     # The user ran ocm start / restart during the outage: start over
-    rp=$(stat -c %Y "$RUN_PROFILE" 2>/dev/null || echo 0); [ $((OUT_START + OUT_REC)) = 0 ] || [ "$rp" -le $((OUT_START + OUT_REC)) ] || outage_clear
+    [ $((OUT_START + OUT_REC)) = 0 ] || [ "$rp" -le $((OUT_START + OUT_REC)) ] || outage_clear
     outage_step "$now" "$status" "$CAND" "$bad_start" "$REASON" && due=1
     if [ "${CFG[AUTO_RECONNECT]}" = on ] && [ "$S_OCPID" != "-" ] && [ "$(get_phase)" = up ] && svc_active; then
       if [ $due = 1 ]; then outage_kicked "$now"; req=pace; want="degraded-$((now - OUT_START))s:${REASON} n=$OUT_LEVEL next=$(fmt_dur $(( $(outage_due) - now )))"
@@ -3114,11 +3119,11 @@ _watch_loop() {
 
     # --- Write sample ---
     [ "$LOW_DISK" = 0 ] && printf '%s\n' "$LINE" >> "$SAMPLES" 2>/dev/null
-    printf '%s %s %s\n' "$status" "$since" "$LINE" > "$WATCH_LIB/current" 2>/dev/null
+    printf '%s %s %s\n' "$status" "$hs" "$LINE" > "$WATCH_LIB/current" 2>/dev/null
 
     # --- Heartbeat, rotation, disk, follow-up process care ---
     if [ $((now - last_hb)) -ge "$HEARTBEAT_EVERY" ]; then
-      ev "HEARTBEAT status=$status for=$(fmt_dur $((now - since))) samples=$(stat -c%s "$SAMPLES" 2>/dev/null)B"
+      ev "HEARTBEAT status=$status for=$(fmt_dur $((now - hs))) samples=$(stat -c%s "$SAMPLES" 2>/dev/null)B"
       last_hb=$now
     fi
     rotate_file "$SAMPLES" "$KEEP_SAMPLES"
