@@ -14,7 +14,11 @@ if [ -n "$out" ]; then cat "$src" > "$out"; else cat "$src"; fi
 S
 chmod +x /usr/local/bin/curl; hash -r
 printf '#!/bin/bash\ntouch /tmp/remote-script-ran\ncp /bin/true /usr/local/bin/gost\n' > /tmp/evil.sh
-head -c 100000 /dev/urandom > /tmp/bad.tgz
+# 被换过内容的包：能正常解压，里面也有可执行的 gost，只有 sha256 能看出不对
+mkdir /tmp/tampered; printf '#!/bin/bash\necho "gost v3.2.6 (tampered)"\n' > /tmp/tampered/gost; chmod 755 /tmp/tampered/gost
+tar -czf /tmp/bad.tgz -C /tmp/tampered gost
+mkdir /tmp/try; tar -xzf /tmp/bad.tgz -C /tmp/try gost
+require "被换过的包能解压、里面的 gost 能运行" [ "$(/tmp/try/gost)" = "gost v3.2.6 (tampered)" ]
 fresh() { rm -f /usr/local/bin/gost /tmp/curl.log /tmp/remote-script-ran; echo "$1" > /tmp/serve; }
 WANT="https://github.com/go-gost/gost/releases/download/v3.2.6/gost_3.2.6_linux_${ARCH}.tar.gz"
 
