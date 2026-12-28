@@ -9,7 +9,8 @@ begin() { # 设置里的端口
 stops() { grep -cE '(^| )(stop|restart|kill)( .*)? ocm\.service' "$SCTL_LOG"; }
 starts() { grep -cE '(^| )(start|restart)( .*)? ocm\.service' "$SCTL_LOG"; }
 
-begin 8585; ui main_menu '2\n\nx'
+# 用一个空闲端口，免得和最后一条（自己占用的端口）混在一起
+begin 8586; ui main_menu '2\n\nx'
 require "对照：菜单 2 回车确认后会停止并重新启动（打桩能记录到）" [ "$(stops)" -ge 1 -a "$(starts)" -ge 1 ]
 
 begin 8585; ui main_menu '2\nq\nx'
