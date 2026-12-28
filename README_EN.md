@@ -274,7 +274,7 @@ No field may contain `|`. See also [examples/vpn_accounts.example](examples/vpn_
 ### 🔀 Fallback Proxy (Backup Egress for the Kill Switch)
 
 With the kill switch set to `proxy`, **new connections** to the proxy (SOCKS5 and HTTP) go through a proxy you specify while the VPN is down or reconnecting; as soon as the VPN recovers, new connections switch back to the VPN. Connections established during fallback are not cut by the switch back.
-If no proxy is reachable it behaves like `on`: connections fail outright and **never** use the VPS's own egress. Netns mode only.
+If no proxy is reachable it behaves like `on`: connections fail outright and **never** use the VPS's own egress. Netns mode only, and gost v3 is required (if the machine already had v2, upgrade it first; otherwise the proxy simply fails while the VPN is down).
 
 ```bash
 ocm proxy add                     # add one field by field (password not echoed); or main menu 11 [Manage fallback proxies]
@@ -427,6 +427,7 @@ ip netns exec ocm_vpn_space ss -lntp            # gost listens inside the netns
 
 - ✨ **New**: the listen scope accepts several addresses, e.g. `127.0.0.1,100.64.0.5`, and the proxy listens only on those local addresses. If one is not on this host yet the VPN connects anyway and it is added once it appears; lost `socat` processes or `iptables` rules are restored as well. With `iptables`, outside connections also work when the forward policy of the host is DROP
 - ✨ **New**: the proxy port in Netns mode accepts both SOCKS5 and HTTP with the same username and password, also while a fallback proxy is in use (requires gost v3)
+- 🔧 **Changed**: fallback proxies need gost v3. With v2 installed, `ocm proxy test` and the pre-start check now say so instead of "gost cannot parse this proxy"
 - 🔒 **Security**: `iptables` forwarding rules left behind by an abnormal exit could not be removed once the state file was lost, so other machines might still reach the proxy after switching to "local only". Leftovers are now removed by target address on every start; rules of other programs are untouched
 - 🔧 **Fixed**: adding an account from the menu lost backslashes and leading/trailing spaces in the password, and deleting an account could leave the default pointing at a different one. The default now always follows the same account (if the default itself is deleted, the first account becomes the default and you are told); accounts cannot be deleted while the VPN is running; account files edited on Windows (CRLF) work as is
 - 🔧 **Fixed**: an invalid cron expression made the menu exit without an explanation. The reason given by crontab is now shown, the menu stays open and existing jobs are left alone

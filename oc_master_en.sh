@@ -1176,6 +1176,7 @@ _tcp_probe() { timeout 3 bash -c ">/dev/tcp/$1/$2" 2>/dev/null; }
 _yaml_q() { local q="'"; printf "'%s'" "${1//$q/$q$q}"; }
 # Is the installed gost v3? (v2 does not understand this config format)
 _gost_v3() { gost -V 2>&1 | _gq -E 'gost v?3\.'; }
+_gost_old() { command -v gost >/dev/null 2>&1 && ! _gost_v3; }
 # gost v3 config of the main proxy; auto = SOCKS5 and HTTP on the same port. A file instead of -L: the password stays out of the process arguments and is not URL-decoded. $1=listen (address:port) $2=output file
 _main_gen_yaml() {
   ( umask 077
@@ -1234,6 +1235,7 @@ proxies_list() {
 # Access https://api.ipify.org once from this host through the proxy and print the egress IP (the IP websites see during fallback)
 proxy_test_one() {
   local line ip t0 t1 dir port pid eg i
+  ! _gost_old || { log_err "Fallback proxies need gost v3; v2 is installed."; return 1; }
   line=$(proxy_line "$1")
   proxy_parse "$line" || { printf '  %s) %s: format error: %s\n' "$1" "${line%%|*}" "$P_ERR"; return 1; }
   printf '  %s) %s (%s %s:%s)' "$1" "$P_NAME" "$P_TYPE" "$P_HOST" "$P_PORT"
@@ -1257,6 +1259,7 @@ proxy_test_one() {
 proxy_test_all() {
   local n i; n=$(proxies_count)
   [ "$n" -gt 0 ] || { echo "  (no fallback proxies yet)"; return 0; }
+  ! _gost_old || { log_err "Fallback proxies need gost v3; v2 is installed."; return 1; }
   echo "Accessing https://api.ipify.org from this host through each proxy (the egress IP shown is what websites see during fallback):"
   for ((i=1; i<=n; i++)); do proxy_test_one "$i" || true; done
   return 0
@@ -1356,7 +1359,7 @@ manage_proxies() {
          if [ -n "$a" ]; then proxy_add_line "$a" || true; fi; _pause ;;
       3) read -rp "Index or display name to delete: " a || a=""
          if [ -n "$a" ]; then proxy_del "$a" || true; fi; _pause ;;
-      4) proxy_test_all; _pause ;;
+      4) proxy_test_all || true; _pause ;;
       5) proxy_choose || true; _pause ;;
       6) _proxies_template | less -R -F -X || true ;;
       0|"") return 0 ;;
@@ -1372,7 +1375,7 @@ cmd_proxy() {
     add)     if [ $# -ge 1 ]; then proxy_add_line "$1" || return 2; else proxy_add_interactive || return 1; fi ;;
     del|rm)  [ $# -ge 1 ] || { log_err "Usage: ocm proxy del <index|display name>"; return 2; }; proxy_del "$1" || return 1 ;;
     test)    if [ $# -ge 1 ]; then i=$(proxy_resolve_ref "$1") || { log_err "Proxy not found: $1"; return 2; }; proxy_test_one "$i" || return 1
-             else proxy_test_all; fi ;;
+             else proxy_test_all || return 1; fi ;;
     format)  _proxies_template ;;
     path)    echo "$PROXIES_FILE" ;;
     *) log_err "Usage: ocm proxy list | add ['line'] | del <index|name> | test [index|name] | format | path"; return 2 ;;
@@ -2361,6 +2364,7 @@ start_preflight() {
         local fp="${CFG[FALLBACK_PROXY]:-auto}" _l
         [ "$fp" = auto ] || proxy_find "$fp" >/dev/null || { log_err "Fallback proxy [$fp] is not in the list (ocm proxy list)."; return 1; }
         while IFS= read -r _l; do proxy_parse "$_l" || log_warn "A line in the fallback proxy list has a format error and will be skipped: ${_l%%|*} ($P_ERR)"; done < <(_proxies_lines)
+        ! _gost_old || log_warn "Fallback proxies need gost v3, but v2 is installed; the proxy will simply fail while the VPN is down."
       fi
       ;;
     ocproxy)

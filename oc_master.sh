@@ -1176,6 +1176,7 @@ _tcp_probe() { timeout 3 bash -c ">/dev/tcp/$1/$2" 2>/dev/null; }
 _yaml_q() { local q="'"; printf "'%s'" "${1//$q/$q$q}"; }
 # 已装的 gost 是不是 v3（v2 不认配置文件的写法）
 _gost_v3() { gost -V 2>&1 | _gq -E 'gost v?3\.'; }
+_gost_old() { command -v gost >/dev/null 2>&1 && ! _gost_v3; }
 # 主代理的 gost v3 配置，auto＝同一个端口接受 SOCKS5 和 HTTP。用文件而不是 -L：密码不进进程参数，也不经 URL 解码。$1=监听（地址:端口）$2=输出文件
 _main_gen_yaml() {
   ( umask 077
@@ -1234,6 +1235,7 @@ proxies_list() {
 # 从本机经该代理访问一次 https://api.ipify.org，打印出口 IP（即回落时网站看到的 IP）
 proxy_test_one() {
   local line ip t0 t1 dir port pid eg i
+  ! _gost_old || { log_err "回落代理需要 gost v3，当前是 v2。"; return 1; }
   line=$(proxy_line "$1")
   proxy_parse "$line" || { printf '  %s) %s：格式错误：%s\n' "$1" "${line%%|*}" "$P_ERR"; return 1; }
   printf '  %s) %s（%s %s:%s）' "$1" "$P_NAME" "$P_TYPE" "$P_HOST" "$P_PORT"
@@ -1257,6 +1259,7 @@ proxy_test_one() {
 proxy_test_all() {
   local n i; n=$(proxies_count)
   [ "$n" -gt 0 ] || { echo "  （还没有回落代理）"; return 0; }
+  ! _gost_old || { log_err "回落代理需要 gost v3，当前是 v2。"; return 1; }
   echo "从本机经各代理访问 https://api.ipify.org（显示的出口 IP 就是回落时网站看到的 IP）："
   for ((i=1; i<=n; i++)); do proxy_test_one "$i" || true; done
   return 0
@@ -1356,7 +1359,7 @@ manage_proxies() {
          if [ -n "$a" ]; then proxy_add_line "$a" || true; fi; _pause ;;
       3) read -rp "要删除的序号或显示名: " a || a=""
          if [ -n "$a" ]; then proxy_del "$a" || true; fi; _pause ;;
-      4) proxy_test_all; _pause ;;
+      4) proxy_test_all || true; _pause ;;
       5) proxy_choose || true; _pause ;;
       6) _proxies_template | less -R -F -X || true ;;
       0|"") return 0 ;;
@@ -1372,7 +1375,7 @@ cmd_proxy() {
     add)     if [ $# -ge 1 ]; then proxy_add_line "$1" || return 2; else proxy_add_interactive || return 1; fi ;;
     del|rm)  [ $# -ge 1 ] || { log_err "用法：ocm proxy del <序号|显示名>"; return 2; }; proxy_del "$1" || return 1 ;;
     test)    if [ $# -ge 1 ]; then i=$(proxy_resolve_ref "$1") || { log_err "找不到代理：$1"; return 2; }; proxy_test_one "$i" || return 1
-             else proxy_test_all; fi ;;
+             else proxy_test_all || return 1; fi ;;
     format)  _proxies_template ;;
     path)    echo "$PROXIES_FILE" ;;
     *) log_err "用法：ocm proxy list | add ['一行'] | del <序号|名称> | test [序号|名称] | format | path"; return 2 ;;
@@ -2361,6 +2364,7 @@ start_preflight() {
         local fp="${CFG[FALLBACK_PROXY]:-auto}" _l
         [ "$fp" = auto ] || proxy_find "$fp" >/dev/null || { log_err "回落代理「$fp」不在列表里（ocm proxy list）。"; return 1; }
         while IFS= read -r _l; do proxy_parse "$_l" || log_warn "回落代理列表有一行格式错误，会被跳过：${_l%%|*}（$P_ERR）"; done < <(_proxies_lines)
+        ! _gost_old || log_warn "回落代理需要 gost v3，当前是 v2；掉线期间代理会直接失败。"
       fi
       ;;
     ocproxy)
