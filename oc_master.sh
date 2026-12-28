@@ -521,6 +521,17 @@ setup_ssh_protect_routes() {
 }
 
 # --- Network Namespace 管理 ---
+# 宿主 FORWARD 策略是 DROP 时（装了 Docker / ufw 常见）netns 出不去网，所以给 veth 单独放行：出向全放，回向只放已建立的连接。
+# 带注释 ocm-netns，先删后插，所以重复启动不累积；cleanup_netns 里删净。仅 IPv4
+_ns_forward() { # add|del
+  local -a out=(-i "$VETH_HOST" -m comment --comment ocm-netns -j ACCEPT)
+  local -a back=(-o "$VETH_HOST" -m conntrack --ctstate "ESTABLISHED,RELATED" -m comment --comment ocm-netns -j ACCEPT)
+  while "$IPTABLES_CMD" -w -D FORWARD "${out[@]}" 2>/dev/null; do :; done
+  while "$IPTABLES_CMD" -w -D FORWARD "${back[@]}" 2>/dev/null; do :; done
+  [ "$1" = add ] || return 0
+  "$IPTABLES_CMD" -w -I FORWARD 1 "${out[@]}" && "$IPTABLES_CMD" -w -I FORWARD 1 "${back[@]}" && return 0
+  ev "SUP netns-forward rule-failed"; return 0
+}
 setup_netns() {
   ensure_pkg_iptables
   log_info "正在配置 Network Namespace: ${NETNS_NAME}..."
@@ -566,6 +577,7 @@ setup_netns() {
     log_warn "无法找到默认网关设备，可能无法为 Netns 配置出口 NAT"
   fi
   
+  _ns_forward add
   log "Netns 环境已就绪。"
 }
 cleanup_netns() {
@@ -573,6 +585,7 @@ cleanup_netns() {
   
   local MASQUERADE_RULE="-s ${VETH_SUBNET} ! -o ${VETH_HOST} -j MASQUERADE"
   "$IPTABLES_CMD" -t nat -D POSTROUTING ${MASQUERADE_RULE} 2>/dev/null || true
+  _ns_forward del
   
   "$IP_CMD" netns del "${NETNS_NAME}" 2>/dev/null || true
   "$IP_CMD" link del "${VETH_HOST}" 2>/dev/null || true

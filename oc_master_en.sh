@@ -521,6 +521,17 @@ setup_ssh_protect_routes() {
 }
 
 # --- Network Namespace management ---
+# With a DROP policy on the host FORWARD chain (common with Docker / ufw) the netns cannot get out, so allow the veth explicitly: all outbound, inbound only for established connections.
+# Tagged ocm-netns and deleted before being inserted, so repeated starts do not pile up; cleanup_netns removes them. IPv4 only
+_ns_forward() { # add|del
+  local -a out=(-i "$VETH_HOST" -m comment --comment ocm-netns -j ACCEPT)
+  local -a back=(-o "$VETH_HOST" -m conntrack --ctstate "ESTABLISHED,RELATED" -m comment --comment ocm-netns -j ACCEPT)
+  while "$IPTABLES_CMD" -w -D FORWARD "${out[@]}" 2>/dev/null; do :; done
+  while "$IPTABLES_CMD" -w -D FORWARD "${back[@]}" 2>/dev/null; do :; done
+  [ "$1" = add ] || return 0
+  "$IPTABLES_CMD" -w -I FORWARD 1 "${out[@]}" && "$IPTABLES_CMD" -w -I FORWARD 1 "${back[@]}" && return 0
+  ev "SUP netns-forward rule-failed"; return 0
+}
 setup_netns() {
   ensure_pkg_iptables
   log_info "Configuring Network Namespace: ${NETNS_NAME}..."
@@ -566,6 +577,7 @@ setup_netns() {
     log_warn "Could not find default gateway device, may not be able to configure egress NAT for Netns"
   fi
   
+  _ns_forward add
   log "Netns environment is ready."
 }
 cleanup_netns() {
@@ -573,6 +585,7 @@ cleanup_netns() {
   
   local MASQUERADE_RULE="-s ${VETH_SUBNET} ! -o ${VETH_HOST} -j MASQUERADE"
   "$IPTABLES_CMD" -t nat -D POSTROUTING ${MASQUERADE_RULE} 2>/dev/null || true
+  _ns_forward del
   
   "$IP_CMD" netns del "${NETNS_NAME}" 2>/dev/null || true
   "$IP_CMD" link del "${VETH_HOST}" 2>/dev/null || true
