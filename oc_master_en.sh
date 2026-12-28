@@ -3943,9 +3943,9 @@ _doc_dns() {
 }
 _doc_port() {
   local who; [ "$DOC_MODE" != default ] && command -v ss >/dev/null 2>&1 && settings_validate SOCKS_PORT "$DOC_PORT" >/dev/null 2>&1 || return 0
-  # while running, the listen address item tells which address is taken
-  if { [ $DOC_RUN = 0 ] || [ "$ST_HAVE" = 0 ]; } && who=$(_doc_holder "$DOC_PORT"); then _doc E "Port: $DOC_PORT is taken by another\vprogram ($who)" "stop it, or change [Proxy port]\vin Settings"
-  elif [ $DOC_RUN = 1 ] && [ "$ST_HAVE" = 1 ]; then _doc O "Port: $DOC_PORT is in use by ocm"
+  # while running, the listen address item tells which address is taken. With no address listening yet, ocm is not using the port, so check it as usual
+  if { [ $DOC_RUN = 0 ] || [ "$ST_HAVE" = 0 ] || [ -z "$L_UP" ]; } && who=$(_doc_holder "$DOC_PORT"); then _doc E "Port: $DOC_PORT is taken by another\vprogram ($who)" "stop it, or change [Proxy port]\vin Settings"
+  elif [ $DOC_RUN = 1 ] && [ "$ST_HAVE" = 1 ] && [ -n "$L_UP" ]; then _doc O "Port: $DOC_PORT is in use by ocm"
   else _doc O "Port: $DOC_PORT is free"; fi
 }
 _doc_listen() {

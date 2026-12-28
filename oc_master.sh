@@ -3943,9 +3943,9 @@ _doc_dns() {
 }
 _doc_port() {
   local who; [ "$DOC_MODE" != default ] && command -v ss >/dev/null 2>&1 && settings_validate SOCKS_PORT "$DOC_PORT" >/dev/null 2>&1 || return 0
-  # 运行中看监听地址那一项：能分清是哪个地址被占
-  if { [ $DOC_RUN = 0 ] || [ "$ST_HAVE" = 0 ]; } && who=$(_doc_holder "$DOC_PORT"); then _doc E "端口：$DOC_PORT 被别的程序占用（$who）" "关掉它，或在设置里换「代理端口」"
-  elif [ $DOC_RUN = 1 ] && [ "$ST_HAVE" = 1 ]; then _doc O "端口：$DOC_PORT 正由 ocm 使用"
+  # 运行中看监听地址那一项：能分清是哪个地址被占。一个地址都没监听上时，端口不是 ocm 在用，照常检查
+  if { [ $DOC_RUN = 0 ] || [ "$ST_HAVE" = 0 ] || [ -z "$L_UP" ]; } && who=$(_doc_holder "$DOC_PORT"); then _doc E "端口：$DOC_PORT 被别的程序占用（$who）" "关掉它，或在设置里换「代理端口」"
+  elif [ $DOC_RUN = 1 ] && [ "$ST_HAVE" = 1 ] && [ -n "$L_UP" ]; then _doc O "端口：$DOC_PORT 正由 ocm 使用"
   else _doc O "端口：$DOC_PORT 可用"; fi
 }
 _doc_listen() {

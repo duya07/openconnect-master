@@ -96,6 +96,16 @@ printf '%s\n' "-P FORWARD DROP" "$R1" "$R2" > $F/fwd; doc; check_eq "防火墙�
 up; st 127.0.0.1,10.9.9.9 127.0.0.1; one "地址在本机但没监听上" W "监听地址：10.9.9.9 还没监听上" "Listen address: 10.9.9.9 is not listening yet"
 socat TCP4-LISTEN:8585,fork,reuseaddr EXEC:true >/dev/null 2>&1 & O=$!; sleep 0.5; one "地址在本机但端口被占" E "监听地址：10.9.9.9 的端口 8585被别的程序占用（socat）。" "Listen address: port 8585 on 10.9.9.9 is taken by another program (socat)."; kill $O; sleep 0.3
 
+# 运行中的「端口」项：一个地址都没监听上时不说正由 ocm 使用，照常检查有没有被占
+if is_zh; then P_USE="✅ 端口：8585 正由 ocm 使用"; P_FREE="✅ 端口：8585 可用"; P_BUSY="❌ 端口：8585 被别的程序占用（socat）"; else P_USE="✅ Port: 8585 is in use by ocm"; P_FREE="✅ Port: 8585 is free"; P_BUSY="❌ Port: 8585 is taken by another program (socat)"; fi
+up; doc; check_has "端口对照：正常监听" "$P_USE" "$J"
+sed -i '/^LISTEN_UP=/d' /run/oc_manager.state; doc; check_has "端口对照：旧状态文件没有 LISTEN_UP" "$P_USE" "$J"
+sed -i 's/^MODE=.*/MODE=ocproxy/; /^FORWARDER=/d' /run/oc_manager.state; doc; check_has "端口对照：ocproxy 模式" "$P_USE" "$J"
+up; st 10.1.2.3,10.1.2.4 ""; doc; check_has "地址全部暂缺、端口空闲：说可用" "$P_FREE" "$J"; check_lacks "地址全部暂缺、端口空闲：不说正由 ocm 使用" "$P_USE" "$J"
+check_eq "地址全部暂缺、端口空闲：只有两个地址的提醒" "0 $(total 0 2)" "$RC $(tail -n1 <<<"$OUT")"
+socat TCP4-LISTEN:8585,fork,reuseaddr EXEC:true >/dev/null 2>&1 & O=$!; sleep 0.5; doc; check_has "地址全部暂缺、端口被占：说被谁占了" "$P_BUSY" "$J"; check_lacks "地址全部暂缺、端口被占：不说正由 ocm 使用" "$P_USE" "$J"
+check_eq "地址全部暂缺、端口被占：1 个问题" "1 $(total 1 2)" "$RC $(tail -n1 <<<"$OUT")"; kill $O; sleep 0.3
+
 # 敏感内容、参数、root、菜单
 base; accounts 'A|u|pw-ACC|usr:pw-HOST@gw.local:9443|' 'B|u|pw-B'; settings ACCOUNT=1 SOCKS_PORT=8585 KILL_SWITCH=proxy SOCKS_USER=bob 'SOCKS_PASS=pw-/SOCKS' 'EXTRA_PROBE_URL=http://x.test/a?token=pw-URL' 'OC_EXTRA=--token-secret=pw-OC'; printf 'pw-LINE\nbak|socks5|127.0.0.1|9444|bob|pw-FB\n' > $PX
 doc; check "对照：这份输出里有问题也有提醒" grep -qxF "$(total 2 2)" <<<"$OUT"; check_lacks "输出不含任何密码或口令" "pw-" "$OUT"; check_lacks "不显示探测地址 ? 之后的内容" "token" "$OUT"
