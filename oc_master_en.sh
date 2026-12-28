@@ -835,7 +835,7 @@ Too short is falsely triggered by UDP channel switches and brief jitter; too lon
 This is the wait before the first attempt. If it still does not work, the waits grow: 5, 15, 30, 60 minutes, then hourly; the tunnel stays up meanwhile, so recovery is noticed right away.";;
     EGRESS_CHECK) echo "Being logged in does not mean traffic gets through. This decides how the egress is verified; if it fails, a soft reconnect follows after the time set in [DEGRADED_WAIT].
 Automatic: if the VPN takes all traffic, a public test address is probed; if it only takes some networks, the [Extra probe URL] is used when set, otherwise nothing is checked.
-Extra probe URL only: only the [Extra probe URL] is probed, 2xx / 3xx counts as working; if it is empty nothing is checked.
+Extra probe URL only: the [Extra probe URL] decides whether traffic gets through, 2xx / 3xx counts as working; if it is empty nothing is checked. If the VPN takes all traffic, the egress IP is still compared, and a proxy found bypassing the VPN is reconnected.
 Do not check: only looks at whether the process, the interface and the proxy are there.";;
     SESSION_RESTART) echo "Once the session reaches this length, reconnect on purpose: openconnect logs out normally and logs in again about 1-2 seconds later; the proxy pauses for a few seconds.
 Use it when the server has a fixed session length (e.g. it kicks you after 2 hours), to reconnect at a time you choose before being kicked.
@@ -2687,7 +2687,8 @@ sample() {
 
   # --- Egress IP (low frequency): egress via SOCKS vs host egress; identical = the proxy is not going through the VPN ---
   S_EG="-"; S_NSDNS="-"
-  if [ -n "$proxy" ] && [ "$S_CHK" = public ] && { [ $((TICK % EGRESS_EVERY)) -eq 1 ] || [ "${FORCE_EGRESS:-0}" = 1 ]; }; then
+  # ocproxy has no path straight to the host and S_DEFTUN is always 0: the egress is only recorded, FALLBACK is deliberately not judged
+  if [ -n "$proxy" ] && { [ "$S_CHK" = public ] || { [ "$S_CHK" = extra ] && [ $S_DEFTUN = 1 ]; }; } && { [ $((TICK % EGRESS_EVERY)) -eq 1 ] || [ "${FORCE_EGRESS:-0}" = 1 ]; }; then
     if [ "$HOST_EG" = "-" ] || [ $((S_E - HOST_EG_AT)) -ge "$HOST_EGRESS_TTL" ]; then
       local h; h=$(curl -4 -s --max-time 6 https://api.ipify.org 2>/dev/null || true)
       [ -z "$h" ] && h=$(curl -4 -s --max-time 6 https://ifconfig.me/ip 2>/dev/null || true)
@@ -2703,7 +2704,7 @@ sample() {
       if timeout 5 ip netns exec "$NETNS_NAME" getent ahostsv4 www.gstatic.com >/dev/null 2>&1; then S_NSDNS=ok; else S_NSDNS=FAIL; fi
     fi
   fi
-  if [ -z "$proxy" ] || [ "$S_CHK" != public ] || [ $S_DEFTUN = 0 ]; then FALLBACK=0; fi
+  if [ -z "$proxy" ] || [ "$S_CHK" = none ] || [ $S_DEFTUN = 0 ]; then FALLBACK=0; fi
   S_FB="-"
   if [ -r "$FB_STATE_FILE" ]; then local _fa _fn; read -r _ _fa _fn < "$FB_STATE_FILE"; S_FB="${_fn// /_}@${_fa}"; fi
 

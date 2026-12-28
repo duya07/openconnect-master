@@ -835,7 +835,7 @@ IPv6 且你要经代理走 IPv6 时才需要；全局开启可能让宿主不再
 这是第 1 次的等待。还是不通就越等越久：5、15、30、60 分钟，之后每小时一次；期间隧道保持在线，恢复了能立刻发现。";;
     EGRESS_CHECK) echo "VPN 登录成功不等于能上网。这里决定怎么确认出口正常，不正常时按「隧道不通多久后软重连」处理。
 自动判断：VPN 接管全部流量时访问公网测试地址；只接管部分网段时，填了「额外探测 URL」就用它，没填就不检查。
-只看附加探测地址：只访问「额外探测 URL」，返回 2xx / 3xx 算正常；没填等于不检查。
+只看附加探测地址：用「额外探测 URL」判断通不通，返回 2xx / 3xx 算正常；没填等于不检查。VPN 接管全部流量时，仍会核对出口 IP，发现代理没走 VPN 就重连。
 不检查：只看进程、网卡和代理在不在。";;
     SESSION_RESTART) echo "会话满这个时长就主动重连一次：openconnect 先正常登出，约 1–2 秒后重新登录，代理中断几秒。
 用途：服务器有固定会话时长（例如 2 小时就踢）时，赶在被踢之前、在自己定的时间点重连。
@@ -2687,7 +2687,8 @@ sample() {
 
   # --- 出口 IP（低频）：经 SOCKS 的出口 vs 宿主出口；相同 = 代理没走 VPN ---
   S_EG="-"; S_NSDNS="-"
-  if [ -n "$proxy" ] && [ "$S_CHK" = public ] && { [ $((TICK % EGRESS_EVERY)) -eq 1 ] || [ "${FORCE_EGRESS:-0}" = 1 ]; }; then
+  # ocproxy 没有直连宿主的路径，S_DEFTUN 恒为 0：只记录出口、有意不判 FALLBACK
+  if [ -n "$proxy" ] && { [ "$S_CHK" = public ] || { [ "$S_CHK" = extra ] && [ $S_DEFTUN = 1 ]; }; } && { [ $((TICK % EGRESS_EVERY)) -eq 1 ] || [ "${FORCE_EGRESS:-0}" = 1 ]; }; then
     if [ "$HOST_EG" = "-" ] || [ $((S_E - HOST_EG_AT)) -ge "$HOST_EGRESS_TTL" ]; then
       local h; h=$(curl -4 -s --max-time 6 https://api.ipify.org 2>/dev/null || true)
       [ -z "$h" ] && h=$(curl -4 -s --max-time 6 https://ifconfig.me/ip 2>/dev/null || true)
@@ -2703,7 +2704,7 @@ sample() {
       if timeout 5 ip netns exec "$NETNS_NAME" getent ahostsv4 www.gstatic.com >/dev/null 2>&1; then S_NSDNS=ok; else S_NSDNS=FAIL; fi
     fi
   fi
-  if [ -z "$proxy" ] || [ "$S_CHK" != public ] || [ $S_DEFTUN = 0 ]; then FALLBACK=0; fi
+  if [ -z "$proxy" ] || [ "$S_CHK" = none ] || [ $S_DEFTUN = 0 ]; then FALLBACK=0; fi
   S_FB="-"
   if [ -r "$FB_STATE_FILE" ]; then local _fa _fn; read -r _ _fa _fn < "$FB_STATE_FILE"; S_FB="${_fn// /_}@${_fa}"; fi
 

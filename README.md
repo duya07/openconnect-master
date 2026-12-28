@@ -157,7 +157,7 @@ ssh -N -L 8585:127.0.0.1:8585 root@你的VPS
 | 守护 | 每小时最多重连 `MAX_PER_HOUR` | 数字 | 防止异常时疯狂重试 |
 | 守护 | 认证失败暂停阈值 `AUTH_FAIL_PAUSE` | 数字 | 连续认证失败达到此数即暂停（首次启动就失败会立即停止） |
 | 守护 | 软重连等待 `DEGRADED_WAIT` | 30 / 60 / 90 / 180 秒 | 进程在但代理持续不通多久后第一次主动重连；还是不通则隔 5、15、30、60 分钟再试，之后每小时一次，不占 `MAX_PER_HOUR` |
-| 守护 | 出口检查 `EGRESS_CHECK` | `auto` / `extra` / `off` | `auto`：VPN 接管全部流量时访问公网测试地址；只接管部分网段时用 `EXTRA_PROBE_URL`，没填就不检查。`extra`：只看 `EXTRA_PROBE_URL`（2xx / 3xx 算正常）。`off`：不检查 |
+| 守护 | 出口检查 `EGRESS_CHECK` | `auto` / `extra` / `off` | `auto`：VPN 接管全部流量时访问公网测试地址；只接管部分网段时用 `EXTRA_PROBE_URL`，没填就不检查。`extra`：用 `EXTRA_PROBE_URL` 判断通不通（2xx / 3xx 算正常）；VPN 接管全部流量时仍会核对出口 IP，发现代理没走 VPN 就重连。`off`：不检查 |
 | 守护 | 定时重连 `SESSION_RESTART` | `off` / `110m` / `1h50m` / 纯数字＝分钟 | 会话满这个时长就主动登出并立即重连（最短 10 分钟）；改了即时生效，不用重启 |
 | 守护 | 开机自动连接 `AUTOSTART` | `off` / `on` | 启用 `ocm.service` 开机自启 |
 | 日志 | 诊断日志 `WATCH` | `on` / `off` | `ocm-watch.service` |
