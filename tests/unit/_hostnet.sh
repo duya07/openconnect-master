@@ -1,5 +1,6 @@
 # shellcheck shell=bash
 # B2 用例共用：假的 ip（默认路由存在 /tmp/route 里）、"VPN 断了没还原"的现场、整机模式的存档
+# shellcheck disable=SC2034  # 由各用例使用
 SAVED=/var/lib/oc-master/host-net.saved
 export ROUTE0="default via 192.0.2.1 dev eth0"
 cat > /usr/local/bin/ip <<'S'
