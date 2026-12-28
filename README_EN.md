@@ -324,7 +324,7 @@ While Netns mode is running, choose menu `9) 🧪 Test Netns IPv6 Connectivity`:
 
 ## ⬆️ Upgrading from v8.x
 
-1. `ocm stop` (overwriting the script while it runs would let the running processes read half old, half new content)
+1. `ocm stop`
 2. Overwrite the file with the new script (either language version, same path)
 3. `ocm start`
 
@@ -412,7 +412,7 @@ ip netns exec ocm_vpn_space ss -lntp            # gost listens inside the netns
 - 🔒 **Security**: the SOCKS5 password no longer shows up in process arguments, incident snapshots or the event log: gost v3 is started from a temporary mode-600 config file (deleted once started), fallback proxy passwords stay out of the process arguments too, the self-test curl reads the password and the target URL from stdin, the extra probe URL is shown with everything after `?` masked (`ocm config get` still prints it as is), snapshots mask credentials in process arguments (including `-p` / `-C` / `-F` of openconnect), and changes to `SOCKS_USER` / `SOCKS_PASS` / `OC_EXTRA` / `EXTRA_PROBE_URL` are logged only as changed. The old gost v2 still needs the command line; you are told to upgrade
 - 🔧 **Fixed**: a SOCKS5 password containing characters such as `#` or `%` kept the proxy from starting, or took effect as something else. It now works exactly as typed (also while the fallback proxy is in use)
 - 🔧 **Fixed**: Netns mode never connected when the host firewall drops forwarded traffic (common with Docker or ufw). Two rules tagged `ocm-netns` now allow just this tool's own virtual interface; they are removed on stop
-- 🔧 **Fixed**: with a loopback DNS server on the host (Ubuntu's default `127.0.0.53`) and the kill switch off, Netns mode could not resolve the gateway and never connected. The real upstream servers recorded by systemd-resolved are now used
+- 🔧 **Fixed**: with a loopback DNS server on the host (Ubuntu's default `127.0.0.53`) and the kill switch off, Netns mode could not resolve the gateway and never connected. The real upstream servers recorded by systemd-resolved are now used, and the host's `search` / `domain` / `options` lines are kept
 - 🔧 **Fixed**: restart (menu 2 / `ocm restart`) used to stop first and check afterwards, so cancelling or a failed check left the VPN down. It now stops only after confirmation and all checks have passed
 - 🔧 **Fixed**: with the kill switch on, a VPN gateway whose name moved to a new address was still contacted at the old one. The name is now resolved again before each reconnect
 - 🔧 **Fixed**: if the network was not ready at boot (no default route, or the gateway name did not resolve yet) the service gave up, so connecting at boot did not work. It now retries after 5 / 10 / 20 / 30 / 60 seconds and then every 60 seconds, logs what it is waiting for, and `ocm stop` interrupts it at any time

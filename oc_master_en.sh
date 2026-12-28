@@ -585,15 +585,15 @@ setup_ssh_protect_routes() {
 # Write the netns resolv.conf. The netns has its own loopback, so the host's 127.0.0.53 (systemd-resolved) or 127.0.0.11 (Docker) is unreachable from inside;
 # loopback servers are dropped. If none is left, use the real upstreams recorded by systemd-resolved, and 8.8.8.8 only as the last resort. search / options lines are kept. $1=target file
 netns_write_resolv() {
-  local out="$1" f body
-  for f in /etc/resolv.conf /run/systemd/resolve/resolv.conf; do
-    [ -r "$f" ] || continue
-    if body=$(awk '
+  local out="$1" f body; local -a fs=()
+  for f in /etc/resolv.conf /run/systemd/resolve/resolv.conf; do [ ! -r "$f" ] || fs+=("$f"); done
+  # search / domain / options come from the host's /etc/resolv.conf; only what it lacks is taken from the upstream file
+  body=$(awk '
+      FNR==1 && NR>1 && n { exit }
       $1=="nameserver" { a=$2; gsub(/[][]/, "", a); if (a=="" || a ~ /^127\./ || a ~ /^::1(%|$)/) next; n++; print "nameserver " a; next }
-      $1=="search" || $1=="domain" || $1=="options" { print }
-      END { exit !n }' "$f"); then printf '%s\n' "$body" > "$out"; return; fi
-  done
-  echo "nameserver 8.8.8.8" > "$out"
+      $1=="search" || $1=="domain" || $1=="options" { k=($1=="options"); if (!(k in from)) from[k]=FILENAME; if (from[k]==FILENAME) print }
+      END { exit !n }' "${fs[@]}" /dev/null) && { printf '%s\n' "$body" > "$out"; return; }
+  { [ -z "$body" ] || printf '%s\n' "$body"; echo "nameserver 8.8.8.8"; } > "$out"
   ev "SUP netns-dns fallback=8.8.8.8 (no usable nameserver on host)"
 }
 # With a DROP policy on the host FORWARD chain (common with Docker / ufw) the netns cannot get out, so allow the veth explicitly: all outbound, inbound only for established connections.

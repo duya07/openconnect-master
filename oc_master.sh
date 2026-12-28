@@ -585,15 +585,15 @@ setup_ssh_protect_routes() {
 # 给 netns 写 resolv.conf。netns 的回环是它自己的，宿主的 127.0.0.53（systemd-resolved）、127.0.0.11（Docker）在里面都不通，
 # 所以去掉回环地址；一个都不剩就用 systemd-resolved 记录的真实上游；再没有才用 8.8.8.8。search / options 行保留。$1=目标文件
 netns_write_resolv() {
-  local out="$1" f body
-  for f in /etc/resolv.conf /run/systemd/resolve/resolv.conf; do
-    [ -r "$f" ] || continue
-    if body=$(awk '
+  local out="$1" f body; local -a fs=()
+  for f in /etc/resolv.conf /run/systemd/resolve/resolv.conf; do [ ! -r "$f" ] || fs+=("$f"); done
+  # search / domain / options 用宿主 /etc/resolv.conf 的，它没写的才取上游文件里的
+  body=$(awk '
+      FNR==1 && NR>1 && n { exit }
       $1=="nameserver" { a=$2; gsub(/[][]/, "", a); if (a=="" || a ~ /^127\./ || a ~ /^::1(%|$)/) next; n++; print "nameserver " a; next }
-      $1=="search" || $1=="domain" || $1=="options" { print }
-      END { exit !n }' "$f"); then printf '%s\n' "$body" > "$out"; return; fi
-  done
-  echo "nameserver 8.8.8.8" > "$out"
+      $1=="search" || $1=="domain" || $1=="options" { k=($1=="options"); if (!(k in from)) from[k]=FILENAME; if (from[k]==FILENAME) print }
+      END { exit !n }' "${fs[@]}" /dev/null) && { printf '%s\n' "$body" > "$out"; return; }
+  { [ -z "$body" ] || printf '%s\n' "$body"; echo "nameserver 8.8.8.8"; } > "$out"
   ev "SUP netns-dns fallback=8.8.8.8 (no usable nameserver on host)"
 }
 # 宿主 FORWARD 策略是 DROP 时（装了 Docker / ufw 常见）netns 出不去网，所以给 veth 单独放行：出向全放，回向只放已建立的连接。
