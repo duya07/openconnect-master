@@ -47,12 +47,13 @@ H
 chmod +x /run/gw/http.sh
 socat TCP4-LISTEN:80,fork,reuseaddr EXEC:/run/gw/http.sh &
 echo "nameserver 127.0.0.1" > /etc/resolv.conf   # 网关自己（备用代理用例）也用下面的 DNS
-echo "$GW_IP" > /run/gw/dns-ip
+echo "$GW_IP" > /run/gw/dns-ip   # gw.test 的地址，可写多个（空格分隔）
 # 两个守护循环：停掉进程就会重新拉起；/run/gw/dns-off 存在时 DNS 不应答
 ( while :; do
     if [ -e /run/gw/dns-off ]; then sleep 0.5; continue; fi
+    a=(); for ip in $(cat /run/gw/dns-ip); do a+=("--address=/gw.test/$ip"); done
     dnsmasq -k --conf-file=/dev/null --user=root --no-hosts --no-resolv --local-ttl=1 \
-      "--address=/gw.test/$(cat /run/gw/dns-ip)" "--address=/#/$INET_IP" >/dev/null 2>&1 || true
+      "${a[@]}" "--address=/#/$INET_IP" >/dev/null 2>&1 || true
     sleep 0.3
   done ) &
 while :; do ocserv -f -c conf >>/run/gw/ocserv.log 2>&1 || true; sleep 1; done
