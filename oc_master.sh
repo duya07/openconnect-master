@@ -843,7 +843,7 @@ SET_REGISTRY=(
   "LISTEN|listen|127.0.0.1|127.0.0.1:仅本机（经 SSH 隧道访问）,0.0.0.0:全部网卡（对外开放）|监听范围|代理"
   "SOCKS_AUTH|auth|||代理认证|代理"
   "FORWARDER|choice|socat|socat:socat 进程转发（IPv4+IPv6 入口）,iptables:iptables 双 NAT（仅 IPv4 入口）|端口转发方式|代理"
-  "KILL_SWITCH|choice|off|off:关（掉线期间代理改走 VPS 出口）,on:开（掉线期间代理直接失败）,proxy:回落代理（掉线期间改走指定代理，都不通则失败）|断线保护|安全"
+  "KILL_SWITCH|choice|off|off:关（掉线期间代理改走 VPS 出口）,on:开（掉线期间代理直接失败）,proxy:回落代理（VPN 不通时改走指定代理，都不通则失败）|断线保护|安全"
   "FALLBACK_PROXY|text|auto|auto:自动（按顺序选第一个能连上的）|回落代理选择|安全"
   "DNS_FAST|choice|off|off:系统默认（每次等 5 秒）,on:快速重试（1 秒 × 3 次，轮换服务器）|DNS 超时策略|网络"
   "IPV6_FORWARD|choice|off|off:关,on:开|宿主 IPv6 转发|网络"
@@ -912,6 +912,7 @@ iptables：内核双 NAT，不多一个进程，但只有 IPv4 入口。";;
           代价是重连期间访问会报错。
 回落代理：VPN 不通时，新连接自动改走「回落代理」列表里的代理（${PROXIES_FILE}），VPN 恢复后自动切回；
           回落期间建立的连接不会因切回而中断。代理都连不上时与「开」相同：直接失败，不走 VPS 出口。
+          能登录但出不了公网时也会改走，连续 2 次测通才切回；需要「自动重连」和「诊断日志」都开着，且「出口检查」看的是公网。
           代理在主菜单 11「管理回落代理」或 ocm proxy add 添加，ocm proxy test 测试。
 以上仅 netns 模式有效。";;
     FALLBACK_PROXY) echo "断线保护 = 回落代理 时用哪一个：
@@ -2740,7 +2741,7 @@ _watch() {
 cmd_status() {
   local verbose="${1:-}" ph since st wsince rest
   [ "$EUID" -eq 0 ] || { log_err "请用 root 运行"; return 1; }
-  settings_load
+  settings_load; FB_LINE=""
   title "== OpenConnect Master v${VERSION} =="
   ph=$(get_phase); since=$(get_phase_since)
   printf 'VPN 服务  : %s' "$(systemctl is-active "$SVC_MAIN" 2>/dev/null || true)"
@@ -2763,12 +2764,15 @@ cmd_status() {
     echo
     [ -z "$L_MISS" ] || printf '代理      : %s\n' "$(listen_note)"
     is_vpn_running && printf 'openconnect: pid %s，已运行 %s\n' "$(cat "$PID_FILE")" "$(fmt_dur "$(ps -o etimes= -p "$(cat "$PID_FILE")" 2>/dev/null | tr -d ' ')")"
-    if [ "${KILL_SWITCH:-}" = proxy ]; then
+    if fb_line $'\n            '; then
+      printf '诊断判定  : %s\n' "$FB_LINE"; [ $FB_LINE_OK = 1 ] || echo "            查原因：ocm doctor"
+    elif [ "${KILL_SWITCH:-}" = proxy ]; then
       if [ -r "$FB_STATE_FILE" ]; then
         local fs fa fn; read -r fs fa fn < "$FB_STATE_FILE"
         printf '回落代理  : 使用中「%s」%s（已 %s，VPN 恢复后自动切回）\n' "$fn" "$fa" "$( [[ "$fs" =~ ^[0-9]+$ ]] && fmt_dur $(( $(now_s) - fs )) || echo '?')"
+      elif [ -e "$EGRESS_BAD" ]; then echo "回落代理  : 一个都连不上，会继续试"
       else
-        printf '回落代理  : 待命（VPN 掉线时启用；%s）\n' "$(cfg_label FALLBACK_PROXY)"
+        printf '回落代理  : 待命（VPN 不通时启用；%s）\n' "$(cfg_label FALLBACK_PROXY)"
       fi
     fi
   else
@@ -2776,7 +2780,7 @@ cmd_status() {
   fi
   if [ -r "$WATCH_LIB/current" ]; then
     read -r st wsince rest < "$WATCH_LIB/current"
-    local el; if el=$(egress_line); then printf '诊断判定  : %s\n' "$el"; echo "            查原因：ocm doctor"
+    local el; if [ -n "$FB_LINE" ]; then :; elif el=$(egress_line); then printf '诊断判定  : %s\n' "$el"; echo "            查原因：ocm doctor"
     else
       printf '诊断判定  : %s（已持续 %s）\n' "$st" "$(fmt_dur $(( $(now_s) - wsince )))"
       case "$st $rest" in "UP "*" chk=none"*) [ "${CFG[EGRESS_CHECK]}" != auto ] || echo "            此 VPN 只接管部分网段，不检查公网出口。" ;; esac
@@ -3172,6 +3176,18 @@ egress_line() {
     if [ "$OUT_LEVEL" -gt 0 ]; then more="，第 ${OUT_LEVEL} 次重连，下次约 $(fmt_dur $d) 后"; else more="，约 $(fmt_dur $d) 后重连"; fi
   fi
   echo "已登录，但${what}${1:-}（已持续 $(fmt_dur $((now - OUT_START)))${more}）"
+}
+
+# 状态页用：因出不了公网走着回落代理时的一句话，代替「回落代理：使用中」和「已登录，但…」；不是这种情况返回 1。
+# VPN 刚恢复、还没切回时换一句，FB_LINE_OK=1。结果放在 FB_LINE。$1=断行处插入的内容
+FB_LINE=""; FB_LINE_OK=0
+fb_line() {
+  local s="" n="" why="" ok="" d="?"; FB_LINE=""; FB_LINE_OK=0
+  { read -r s _ n; read -r why; read -r ok; } 2>/dev/null < "$FB_STATE_FILE" || true
+  [ "$why" = egress ] || return 1
+  if [[ "$s" =~ ^[0-9]+$ ]]; then d=$(fmt_dur $(( $(now_s) - s ))); fi
+  if [ "$ok" = confirm ]; then FB_LINE_OK=1; FB_LINE="VPN 已恢复，确认稳定后切回；${1:-}现在仍走回落代理：$n"
+  else FB_LINE="出不了公网，正在走回落代理：${1:-}$n（已持续 $d）"; fi
 }
 
 # ---------------- 主循环 ----------------
@@ -3793,11 +3809,13 @@ show_status() {
       local _ag _sr; _ag=$(ps -o etimes= -p "$(cat "$PID_FILE")" 2>/dev/null | tr -d ' ') || true; _sr=$(_dur_to_s "${CFG[SESSION_RESTART]:-off}" 2>/dev/null || echo 0)
       echo -e "    ${C_BOLD}本次会话:${C_RESET} 已连接 $(fmt_dur "$_ag")$( [[ "$_ag" =~ ^[0-9]+$ ]] && [ "${_sr:-0}" -gt 0 ] && [ "$_ag" -lt "$_sr" ] && echo "   ${C_GREY}定时重连还剩 $(fmt_dur $((_sr - _ag)))${C_RESET}")"
     fi
-    if [ -r "$FB_STATE_FILE" ]; then
+    if fb_line $'\n      '; then
+      echo -e "    ${C_YELLOW}${FB_LINE}${C_RESET}"; [ $FB_LINE_OK = 1 ] || echo "      查原因：菜单 12"
+    elif [ -r "$FB_STATE_FILE" ]; then
       local fs fa fn; read -r fs fa fn < "$FB_STATE_FILE"
       echo -e "    ${C_YELLOW}回落代理:${C_RESET} 使用中「${fn}」${fa}（VPN 恢复后自动切回）"
     fi
-    if [ -r "$WATCH_LIB/current" ]; then
+    if [ -z "$FB_LINE" ] && [ -r "$WATCH_LIB/current" ]; then
       local st ws rest eg; read -r st ws rest < "$WATCH_LIB/current"
       eg=$(grep -o ' eg=[0-9.]*' "$SAMPLES" 2>/dev/null | tail -n1 | cut -d= -f2 || true)
       local el; if el=$(egress_line $'\n      '); then echo -e "    ${C_YELLOW}${el}${C_RESET}"; echo "      查原因：菜单 12"; else
@@ -3952,7 +3970,7 @@ _doc_vpn() {
   fi
   [ "$ST_MODE" = default ] || at="$(probe_addr "$L_UP"):$ST_PORT"
   if vpn_probe "$kind" "$at" "$ST_USER" "$ST_PASS" 5 $(($(now_s) + 9)); then
-    if [ "$kind" = extra ]; then _doc O "VPN：已连接，附加探测地址能访问"; else _doc O "VPN：已连接，能访问公网"; fi
+    if [ "$kind" = extra ]; then _doc O "VPN：已连接，附加探测地址能访问"; elif [ -f "$FB_STATE_FILE" ]; then _doc O "VPN：已恢复，确认稳定后切回"; else _doc O "VPN：已连接，能访问公网"; fi
     return 0
   fi
   if [ "$kind" = extra ]; then _doc E "VPN：已连接，但附加探测地址访问不了" "先确认它本身能打开；要换地址：\v设置 →「额外探测 URL」"; return 0; fi
@@ -3971,6 +3989,7 @@ _doc_vpn() {
        else _doc E "VPN 能连公网，但测试网页返回 $EG_CODE：\v可能要先在网页上登录认证。"; fi ;;
   esac
 }
+_doc_fb_note() { local n=""; [ $DOC_RUN = 1 ] && read -r _ _ n 2>/dev/null < "$FB_STATE_FILE" || true; [ -z "$n" ] || _doc N "现在走回落代理：$n"; }
 _doc_systemd() {
   if ! command -v systemctl >/dev/null 2>&1 || ! [ -d /run/systemd/system ]; then _doc E "systemd：这台机器没在用，VPN 启动不了"
   elif ! [ -f "$UNIT_DIR/$SVC_MAIN" ]; then _doc W "systemd：服务单元还没装" "第一次启动时会自动装"
@@ -4129,7 +4148,7 @@ cmd_doctor() (
   DOC_MODE=${CFG[MODE]}; DOC_PORT=${CFG[SOCKS_PORT]}
   if [ $DOC_RUN = 1 ] && [ -n "$ST_MODE" ]; then DOC_MODE=$ST_MODE; DOC_PORT=${ST_PORT:-$DOC_PORT}; fi
   ST_MODE=$DOC_MODE
-  exec {f1}< <(_doc_vpn) {f2}< <(_doc_gateway) {f3}< <(_doc_fallback)
+  exec {f1}< <(_doc_vpn; _doc_fb_note) {f2}< <(_doc_gateway) {f3}< <(_doc_fallback)
   _doc_show <&"$f1"
   _doc_show < <(_doc_systemd; _doc_deps; _doc_accounts; _doc_settings; _doc_route)
   _doc_show <&"$f2"
@@ -4157,7 +4176,7 @@ OpenConnect Master Manager v${VERSION}
           --listen ADDR        127.0.0.1 | 0.0.0.0 | IP,IP…（逗号分隔）
           --tls-only | --dtls  数据通道：仅 TLS（--no-dtls）/ ESP·DTLS
           --fwd socat|iptables 端口转发方式
-          --kill-switch on|off|proxy  断线保护（proxy = 掉线期间改走回落代理）
+          --kill-switch on|off|proxy  断线保护（proxy = VPN 不通时改走回落代理）
           --fallback 名称|auto 回落代理选择（配合 --kill-switch proxy）
           --dns fast|system    DNS 超时策略
           --mtu N|auto         隧道 MTU

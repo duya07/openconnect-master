@@ -843,7 +843,7 @@ SET_REGISTRY=(
   "LISTEN|listen|127.0.0.1|127.0.0.1:Local only (access via SSH tunnel),0.0.0.0:All interfaces (publicly exposed)|Listen scope|Proxy"
   "SOCKS_AUTH|auth|||Proxy authentication|Proxy"
   "FORWARDER|choice|socat|socat:socat process relay (IPv4+IPv6 entry),iptables:iptables double NAT (IPv4 entry only)|Port forwarding method|Proxy"
-  "KILL_SWITCH|choice|off|off:Off (proxy uses the VPS egress while the VPN is down),on:On (proxy fails outright while the VPN is down),proxy:Fallback proxy (use the given proxies while the VPN is down; fail if none is reachable)|Kill switch|Security"
+  "KILL_SWITCH|choice|off|off:Off (proxy uses the VPS egress while the VPN is down),on:On (proxy fails outright while the VPN is down),proxy:Fallback proxy (use the given proxies while the VPN fails; fail if none is reachable)|Kill switch|Security"
   "FALLBACK_PROXY|text|auto|auto:Auto (first reachable one in list order)|Fallback proxy choice|Security"
   "DNS_FAST|choice|off|off:System default (waits 5 s each time),on:Fast retry (1 s × 3 attempts; rotating servers)|DNS timeout policy|Network"
   "IPV6_FORWARD|choice|off|off:Off,on:On|Host IPv6 forwarding|Network"
@@ -912,6 +912,7 @@ On            : when the VPN is down the proxy fails outright (the firewall insi
                 the cost is that requests error out while reconnecting.
 Fallback proxy: when the VPN is down, new connections automatically go through a proxy from the [fallback proxy] list (${PROXIES_FILE}) and switch back once the VPN recovers;
                 connections made during fallback are not cut by the switch back. If no proxy is reachable it behaves like On: fails outright, never via the VPS egress.
+                Also used when the VPN logs in but has no internet access; it switches back after 2 successful tests in a row. This needs [Auto reconnect] and [Diagnostic log] on, and an [Egress check] that looks at the internet.
                 Add proxies via main menu 11 [Manage fallback proxies] or ocm proxy add; test them with ocm proxy test.
 All of the above apply to netns mode only.";;
     FALLBACK_PROXY) echo "Which proxy to use when kill switch = fallback proxy:
@@ -2740,7 +2741,7 @@ _watch() {
 cmd_status() {
   local verbose="${1:-}" ph since st wsince rest
   [ "$EUID" -eq 0 ] || { log_err "Please run as root"; return 1; }
-  settings_load
+  settings_load; FB_LINE=""
   title "== OpenConnect Master v${VERSION} =="
   ph=$(get_phase); since=$(get_phase_since)
   printf 'VPN service : %s' "$(systemctl is-active "$SVC_MAIN" 2>/dev/null || true)"
@@ -2763,12 +2764,15 @@ cmd_status() {
     echo
     [ -z "$L_MISS" ] || printf 'Proxy       : %s\n' "$(listen_note)"
     is_vpn_running && printf 'openconnect: pid %s, running for %s\n' "$(cat "$PID_FILE")" "$(fmt_dur "$(ps -o etimes= -p "$(cat "$PID_FILE")" 2>/dev/null | tr -d ' ')")"
-    if [ "${KILL_SWITCH:-}" = proxy ]; then
+    if fb_line $'\n            '; then
+      printf 'Diagnosis : %s\n' "$FB_LINE"; [ $FB_LINE_OK = 1 ] || echo "            find out why: ocm doctor"
+    elif [ "${KILL_SWITCH:-}" = proxy ]; then
       if [ -r "$FB_STATE_FILE" ]; then
         local fs fa fn; read -r fs fa fn < "$FB_STATE_FILE"
         printf 'Fallback    : using [%s] %s (for %s; switches back automatically when the VPN recovers)\n' "$fn" "$fa" "$( [[ "$fs" =~ ^[0-9]+$ ]] && fmt_dur $(( $(now_s) - fs )) || echo '?')"
+      elif [ -e "$EGRESS_BAD" ]; then echo "Fallback    : none reachable, retrying"
       else
-        printf 'Fallback    : standby (engages when the VPN drops; %s)\n' "$(cfg_label FALLBACK_PROXY)"
+        printf 'Fallback    : standby (engages when the VPN fails; %s)\n' "$(cfg_label FALLBACK_PROXY)"
       fi
     fi
   else
@@ -2776,7 +2780,7 @@ cmd_status() {
   fi
   if [ -r "$WATCH_LIB/current" ]; then
     read -r st wsince rest < "$WATCH_LIB/current"
-    local el; if el=$(egress_line); then printf 'Diagnosis : %s\n' "$el"; echo "            find out why: ocm doctor"
+    local el; if [ -n "$FB_LINE" ]; then :; elif el=$(egress_line); then printf 'Diagnosis : %s\n' "$el"; echo "            find out why: ocm doctor"
     else
       printf 'Diag verdict: %s (for %s)\n' "$st" "$(fmt_dur $(( $(now_s) - wsince )))"
       case "$st $rest" in "UP "*" chk=none"*) [ "${CFG[EGRESS_CHECK]}" != auto ] || echo "            This VPN only takes some networks; the internet egress is not checked." ;; esac
@@ -3172,6 +3176,18 @@ egress_line() {
     if [ "$OUT_LEVEL" -gt 0 ]; then more=", reconnect ${OUT_LEVEL} done, next in about $(fmt_dur $d)"; else more=", reconnecting in about $(fmt_dur $d)"; fi
   fi
   echo "Logged in, but ${what} ${1:-}(for $(fmt_dur $((now - OUT_START)))${more})"
+}
+
+# For the status pages: one sentence while a fallback proxy is in use because the VPN has no internet access. It replaces "Fallback: using" and "Logged in, but ..."; returns 1 otherwise.
+# While the VPN is back but not switched to yet, the sentence differs and FB_LINE_OK=1. The result is in FB_LINE. $1=inserted at the line break
+FB_LINE=""; FB_LINE_OK=0
+fb_line() {
+  local s="" n="" why="" ok="" d="?"; FB_LINE=""; FB_LINE_OK=0
+  { read -r s _ n; read -r why; read -r ok; } 2>/dev/null < "$FB_STATE_FILE" || true
+  [ "$why" = egress ] || return 1
+  if [[ "$s" =~ ^[0-9]+$ ]]; then d=$(fmt_dur $(( $(now_s) - s ))); fi
+  if [ "$ok" = confirm ]; then FB_LINE_OK=1; FB_LINE="VPN is back, checking stability; ${1:-}still on fallback proxy: $n"
+  else FB_LINE="No internet; on fallback proxy: ${1:-}$n (for $d)"; fi
 }
 
 # ---------------- Main loop ----------------
@@ -3793,11 +3809,13 @@ show_status() {
       local _ag _sr; _ag=$(ps -o etimes= -p "$(cat "$PID_FILE")" 2>/dev/null | tr -d ' ') || true; _sr=$(_dur_to_s "${CFG[SESSION_RESTART]:-off}" 2>/dev/null || echo 0)
       echo -e "    ${C_BOLD}Session:${C_RESET} connected for $(fmt_dur "$_ag")$( [[ "$_ag" =~ ^[0-9]+$ ]] && [ "${_sr:-0}" -gt 0 ] && [ "$_ag" -lt "$_sr" ] && echo "   ${C_GREY}planned restart in $(fmt_dur $((_sr - _ag)))${C_RESET}")"
     fi
-    if [ -r "$FB_STATE_FILE" ]; then
+    if fb_line $'\n      '; then
+      echo -e "    ${C_YELLOW}${FB_LINE}${C_RESET}"; [ $FB_LINE_OK = 1 ] || echo "      find out why: menu 12"
+    elif [ -r "$FB_STATE_FILE" ]; then
       local fs fa fn; read -r fs fa fn < "$FB_STATE_FILE"
       echo -e "    ${C_YELLOW}Fallback proxy:${C_RESET} using [${fn}] ${fa} (switches back automatically when the VPN recovers)"
     fi
-    if [ -r "$WATCH_LIB/current" ]; then
+    if [ -z "$FB_LINE" ] && [ -r "$WATCH_LIB/current" ]; then
       local st ws rest eg; read -r st ws rest < "$WATCH_LIB/current"
       eg=$(grep -o ' eg=[0-9.]*' "$SAMPLES" 2>/dev/null | tail -n1 | cut -d= -f2 || true)
       local el; if el=$(egress_line $'\n      '); then echo -e "    ${C_YELLOW}${el}${C_RESET}"; echo "      find out why: menu 12"; else
@@ -3952,7 +3970,7 @@ _doc_vpn() {
   fi
   [ "$ST_MODE" = default ] || at="$(probe_addr "$L_UP"):$ST_PORT"
   if vpn_probe "$kind" "$at" "$ST_USER" "$ST_PASS" 5 $(($(now_s) + 9)); then
-    if [ "$kind" = extra ]; then _doc O "VPN: connected, the extra URL works"; else _doc O "VPN: connected, internet works"; fi
+    if [ "$kind" = extra ]; then _doc O "VPN: connected, the extra URL works"; elif [ -f "$FB_STATE_FILE" ]; then _doc O "VPN: recovered, switching back once\vit proves stable"; else _doc O "VPN: connected, internet works"; fi
     return 0
   fi
   if [ "$kind" = extra ]; then _doc E "VPN: connected, but the extra URL fails" "check that the site itself works; to\vchange it: Settings → [Extra probe URL]"; return 0; fi
@@ -3971,6 +3989,7 @@ _doc_vpn() {
        else _doc E "The VPN reaches the internet, but the\vtest page returned $EG_CODE: maybe a web\vlogin is required first."; fi ;;
   esac
 }
+_doc_fb_note() { local n=""; [ $DOC_RUN = 1 ] && read -r _ _ n 2>/dev/null < "$FB_STATE_FILE" || true; [ -z "$n" ] || _doc N "Now on fallback proxy: $n"; }
 _doc_systemd() {
   if ! command -v systemctl >/dev/null 2>&1 || ! [ -d /run/systemd/system ]; then _doc E "systemd: not in use here, the VPN cannot\vstart"
   elif ! [ -f "$UNIT_DIR/$SVC_MAIN" ]; then _doc W "systemd: the units are not installed yet" "installed automatically on first start"
@@ -4129,7 +4148,7 @@ cmd_doctor() (
   DOC_MODE=${CFG[MODE]}; DOC_PORT=${CFG[SOCKS_PORT]}
   if [ $DOC_RUN = 1 ] && [ -n "$ST_MODE" ]; then DOC_MODE=$ST_MODE; DOC_PORT=${ST_PORT:-$DOC_PORT}; fi
   ST_MODE=$DOC_MODE
-  exec {f1}< <(_doc_vpn) {f2}< <(_doc_gateway) {f3}< <(_doc_fallback)
+  exec {f1}< <(_doc_vpn; _doc_fb_note) {f2}< <(_doc_gateway) {f3}< <(_doc_fallback)
   _doc_show <&"$f1"
   _doc_show < <(_doc_systemd; _doc_deps; _doc_accounts; _doc_settings; _doc_route)
   _doc_show <&"$f2"
@@ -4157,7 +4176,7 @@ Usage: ocm [command] [options]
           --listen ADDR        127.0.0.1 | 0.0.0.0 | IP,IP... (comma-separated)
           --tls-only | --dtls  data channel: TLS only (--no-dtls) / ESP·DTLS
           --fwd socat|iptables port forwarding method
-          --kill-switch on|off|proxy  kill switch (proxy = use the fallback proxies while the VPN is down)
+          --kill-switch on|off|proxy  kill switch (proxy = use the fallback proxies while the VPN fails)
           --fallback NAME|auto fallback proxy choice (with --kill-switch proxy)
           --dns fast|system    DNS timeout policy
           --mtu N|auto         tunnel MTU

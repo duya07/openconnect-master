@@ -11,7 +11,10 @@ require "出不了公网 → 接通回落代理" wait_for 200 fb_why_is egress
 check "事件写明原因，不带密码" [ "$(n_events ' SUP fallback on proxy=甲 .*reason=egress')" -ge 1 ]
 check "对应的 egress-bad 在" clq "[ -e $BADF ]"; check "经代理能上网了，走的是回落代理" via_fb; T_ON=$(now)
 require "重新登录成功" wait_for 60 session_up 2; sleep 12
-check "重新登录后保持回落" fb_why_is egress; check "阶段是已连接" phase_is up; check "仍走回落代理" via_fb; check_eq "没有切回过" 0 "$(n_events ' SUP fallback off ')"
+check "重新登录后保持回落" fb_why_is egress; check "阶段是已连接" phase_is up; check "仍走回落代理" via_fb
+D=$(cl 'ocm doctor 2>&1'); check_has "体检：说清 VPN 卡在哪" "❌ VPN 能解析域名，但连不上公网：" "$D"; check_has "体检：说现在走谁" "➖ 现在走回落代理：甲" "$D"; check_lacks "体检：不说能访问公网" "能访问公网" "$D"
+S=$(cl 'ocm status 2>&1'); check_has "ocm status：出不了公网、走回落代理" "出不了公网，正在走回落代理：" "$S"; check_lacks "ocm status：不再说已登录但" "已登录，但" "$S"
+ check_eq "没有切回过" 0 "$(n_events ' SUP fallback off ')"
 
 # 在线期间代理断了：换下一个；全断：请求失败；恢复：再接上
 fb_proxy_off 1080; check "甲断了 → 换到乙" wait_for 40 fb_name_is 乙; check "换代理的事件带原因" [ "$(n_events ' SUP fallback on proxy=乙 .*reason=egress')" -ge 1 ]; check "走的是乙" wait_for 5 via_fb
@@ -27,6 +30,7 @@ require "定时重连后又登录了" wait_for 40 n_is ' SUP up ' $((N+1)); slee
 gw 'iptables -F INPUT'; require "测通第 1 次：进入确认期" wait_for 60 fb_confirm; check "确认期还走回落代理" via_fb
 unconfirmed() { [ "$(cl "sed -n 2,3p $FBF")" = egress ]; }; no_public; check "第 2 次没通：不切回，确认标记撤掉，重新数" wait_for 50 unconfirmed; sleep 3; check "没切回" fb_why_is egress; check_eq "只通 1 次没有切回" "$OFF" "$(n_events ' SUP fallback off ')"
 gw 'iptables -F INPUT'; require "再次测通第 1 次" wait_for 60 fb_confirm; T1=$(now)
+S=$(cl 'ocm status 2>&1'); D=$(cl 'ocm doctor 2>&1'); check_has "确认期 ocm status" "VPN 已恢复，确认稳定后切回；" "$S"; check_has "确认期体检" "✅ VPN：已恢复，确认稳定后切回" "$D"; check_has "确认期体检：现在走谁" "➖ 现在走回落代理：乙" "$D"
 require "连续 2 次通：切回" wait_for 60 fb_none; T2=$(ev_at ' SUP fallback off '); check "两次相隔约 30 秒（$((T2-T1))）" [ $((T2-T1)) -ge 25 -a $((T2-T1)) -le 45 ]
 check "切回后走 VPN" proxy_via_vpn; check "egress-bad 删掉了" clq "[ ! -e $BADF ]"; check_eq "切回的事件带原因" 1 "$(n_events ' SUP fallback off reason=egress cause=vpn-up ')"
 sleep 4; T_END=$(now)

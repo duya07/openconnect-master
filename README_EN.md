@@ -316,6 +316,9 @@ No field may contain `|`. See also [examples/vpn_accounts.example](examples/vpn_
 ### 🔀 Fallback Proxy (Backup Egress for the Kill Switch)
 
 With the kill switch set to `proxy`, **new connections** to the proxy (SOCKS5 and HTTP) go through a proxy you specify while the VPN is down or reconnecting; as soon as the VPN recovers, new connections switch back to the VPN. Connections established during fallback are not cut by the switch back.
+
+The fallback proxy is also used when the VPN logs in but has no internet access (for example, a campus VPN that only allows internal sites), and it stays in use after logging in again. The VPN itself is then tested every 30 seconds, and traffic switches back after 2 successes in a row. This needs `AUTO_RECONNECT` and `WATCH` on, `EGRESS_CHECK=auto`, and a VPN that takes all traffic; with the extra URL only, a split tunnel, or the check off, the VPN is used as soon as it logs in. With `WATCH` off, the fallback proxy only stays in use when the VPN dropped and still has no internet access after logging in again.
+
 If no proxy is reachable it behaves like `on`: connections fail outright and **never** use the VPS's own egress. Netns mode only, and gost v3 is required (if the machine already had v2, upgrade it first; otherwise the proxy simply fails while the VPN is down).
 
 ```bash
@@ -357,7 +360,7 @@ WS-proxy|socks5+wss://carol:pw@proxy.example.com:443?path=/ws
 <details>
 <summary>How it works</summary>
 
-A second gost runs inside the netns (listening only on the veth address, chained to the selected proxy, configured from a temporary YAML with mode 600 that is deleted once gost starts, so the proxy password never appears in a long-running process's arguments). While the VPN is down, a `REDIRECT` rule in the netns `nat PREROUTING` chain sends new connections forwarded from the host to it; the rule is removed once the VPN recovers. Established connections keep their path through conntrack; for that the script adds a `/32` route to the proxy IP via the veth and keeps a permanent conntrack rule in the netns (otherwise deleting the REDIRECT makes the kernel drop connection tracking in that netns, and connections made during fallback are reset).
+A second gost runs inside the netns (listening only on the veth address, chained to the selected proxy, configured from a temporary YAML with mode 600 that is deleted once gost starts, so the proxy password never appears in a long-running process's arguments). While the VPN is not working (down, or logged in without internet access), a `REDIRECT` rule in the netns `nat PREROUTING` chain sends new connections forwarded from the host to it; the rule is removed once the VPN recovers. Established connections keep their path through conntrack; for that the script adds a `/32` route to the proxy IP via the veth and keeps a permanent conntrack rule in the netns (otherwise deleting the REDIRECT makes the kernel drop connection tracking in that netns, and connections made during fallback are reset).
 
 </details>
 
@@ -458,7 +461,7 @@ Run `ocm doctor` first; it points out most problems directly, see [Look Here Fir
    - On lossy networks try `DATA_CHANNEL=tls`; for "5-second stalls" caused by DNS packet loss inside the VPN try `DNS_FAST=on`
 
 4. **Fallback proxy does not kick in** (`KILL_SWITCH=proxy`)
-   - `ocm proxy test` shows whether each proxy is reachable and its egress IP; `ocm status` shows the fallback proxy as standby / in use
+   - `ocm proxy test` shows whether each proxy is reachable and its egress IP; `ocm status` shows the fallback proxy as standby / in use, or "No internet; on fallback proxy" when the VPN logs in but has no internet access
    - `SUP fallback …` events in `ocm log report 1`: `unavailable` means no proxy in the list was reachable at that moment
    - A local proxy that listens only on `127.0.0.1` cannot be reached from the netns; make it listen on `0.0.0.0` or `192.168.200.1`
 
@@ -471,6 +474,7 @@ Run `ocm doctor` first; it points out most problems directly, see [Look Here Fir
 
 - ✨ **New**: the listen scope accepts several addresses, e.g. `127.0.0.1,100.64.0.5`, and the proxy listens only on those local addresses. If one is not on this host yet the VPN connects anyway and it is added once it appears; lost `socat` processes or `iptables` rules are restored as well. With `iptables`, outside connections also work when the forward policy of the host is DROP
 - ✨ **New**: the proxy port in Netns mode accepts both SOCKS5 and HTTP with the same username and password, also while a fallback proxy is in use (requires gost v3)
+- ✨ **New**: with the kill switch set to a fallback proxy, it is now also used when the VPN logs in but has no internet access, not only while the VPN is down. It switches back after 2 successful VPN tests in a row; if the proxy in use goes down the next one takes over, and if none is reachable connections fail outright
 - ✨ **New**: the [Manage VPN Accounts] menu can edit accounts and set the default, marked with `★` in the list. When editing, Enter keeps a value; the password is neither shown nor passed in process arguments. **Menu numbers changed**: delete moved from 2 to 4, back from 3 to 0
 - ✨ **New**: `ocm log report` starts with a conclusion (time online, drops, reconnects, common causes, one piece of advice) and keeps only the latest 10 entries per list; `--full` prints the full report as before. A wrong argument shows the usage and returns 2
 - ✨ **New**: `ocm doctor` (main menu 12) checks configuration, dependencies, network, gateway, port, forwarding and the VPN, and says what is wrong and what to do; when the VPN logs in but has no internet it tells DNS failures from a missing egress. It changes nothing
