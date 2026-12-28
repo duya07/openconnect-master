@@ -15,7 +15,7 @@ snap a; ocm doctor > /tmp/doc.out 2>&1; sleep 0.5; snap b; for k in files sum ne
 
 gw_up; gw 'ip addr add 1.1.1.1/32 dev lo'; cl_up; prep
 # 还没启动过：什么都不留下，坏的 PID 文件也不动
-cl 'rm -rf /run/oc-master /var/log/oc-master /var/lib/oc-master; echo 999999 > /run/oc_manager.pid; systemctl is-active x >/dev/null'   # 先让 systemctl 替身建好它自己的目录
+cl 'rm -rf /run/oc-master /var/log/oc-master /var/lib/oc-master; echo broken > /run/oc_manager.pid; systemctl is-active x >/dev/null'   # 先让 systemctl 替身建好它自己的目录
 check_eq "没启动过时：只读" "比完" "$(cl "$RO")"
 check "没启动过时：不建目录" clq '! [ -e /run/oc-master ] && ! [ -e /var/log/oc-master ] && ! [ -e /var/lib/oc-master ]'
 cl 'rm /run/oc_manager.pid'; doc; check_has "没启动过时：VPN 没有运行" "➖ VPN：没有运行" "$OUT"
