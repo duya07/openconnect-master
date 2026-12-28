@@ -1495,6 +1495,18 @@ hostnet_recover() {
   return 0
 }
 
+# systemd 的 ExecStopPost 入口。openconnect 被强杀后还要一小会儿才真正退完（拆网卡），那时恢复会被跳过，所以先等它，最多 10 秒。
+# 到时还在就不恢复，存档留给下一次
+_recover_net() {
+  [ -f "$HOSTNET_SAVED" ] || return 0
+  local end=$((SECONDS + 10))
+  while is_vpn_running; do
+    if [ $SECONDS -ge $end ]; then ev "NET recover-skipped openconnect still running after 10s"; return 0; fi
+    sleep 0.2
+  done
+  hostnet_recover
+}
+
 # v7 的 stop_vpn 原样保留为底层清理函数（按 state 拆除各模式的进程、路由、netns）。
 _teardown_session() {
   # state 文件在时不能早退：失败的启动已写 state 并配好策略路由，早退会跳过
@@ -3597,7 +3609,7 @@ main_entry() {
     uninstall-service) check_root; uninstall_units; log "已移除 systemd 单元（设置与日志保留）" ;;
     _supervise)    _supervise ;;
     _watch)        _watch ;;
-    _recover_net)  check_root; hostnet_recover ;;   # systemd 的 ExecStopPost：只做恢复，无输出
+    _recover_net)  check_root; _recover_net ;;   # systemd 的 ExecStopPost：只做恢复，无输出
     _internal_*)   echo "[$VR_TAG] 旧版 cron 守护已由 systemd 自动重连取代；请在菜单 7 清除该定时任务。" >&2; exit 0 ;;
     *)             log_err "未知命令：$1"; echo "用 ocm -h 查看用法" >&2; exit 2 ;;
   esac

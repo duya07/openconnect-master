@@ -1495,6 +1495,18 @@ hostnet_recover() {
   return 0
 }
 
+# Entry point for systemd's ExecStopPost. After a hard kill openconnect needs a moment to finish exiting (tearing down the interface), and restoring would be skipped, so wait for it, at most 10 seconds.
+# If it is still there after that, do not restore; the saved copy stays for next time
+_recover_net() {
+  [ -f "$HOSTNET_SAVED" ] || return 0
+  local end=$((SECONDS + 10))
+  while is_vpn_running; do
+    if [ $SECONDS -ge $end ]; then ev "NET recover-skipped openconnect still running after 10s"; return 0; fi
+    sleep 0.2
+  done
+  hostnet_recover
+}
+
 # v7's stop_vpn is kept verbatim as the low-level cleanup function (tears down each mode's processes, routes, netns per state).
 _teardown_session() {
   # Must not return early when the state file exists: a failed start has already written state and set up policy routes; returning early would skip
@@ -3597,7 +3609,7 @@ main_entry() {
     uninstall-service) check_root; uninstall_units; log "systemd units removed (settings and logs kept)" ;;
     _supervise)    _supervise ;;
     _watch)        _watch ;;
-    _recover_net)  check_root; hostnet_recover ;;   # systemd ExecStopPost: restore only, no output
+    _recover_net)  check_root; _recover_net ;;   # systemd ExecStopPost: restore only, no output
     _internal_*)   echo "[$VR_TAG] The legacy cron guard has been replaced by systemd auto reconnect; remove that scheduled task in menu 7." >&2; exit 0 ;;
     *)             log_err "Unknown command: $1"; echo "Run ocm -h for usage" >&2; exit 2 ;;
   esac
