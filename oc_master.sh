@@ -2784,8 +2784,9 @@ cmd_report() {
 # 是几十条任务。备份只在 crontab 非空时做，写不进去也不阻断后续操作。
 _CRON_BAK="/root/.oc_master-crontab.bak"
 _backup_crontab() {
+  # $1 = 要备份的内容；不给就取当前 crontab
   local cur=""
-  cur="$(crontab -l 2>/dev/null || true)"
+  if [ $# -gt 0 ]; then cur="$1"; else cur="$(crontab -l 2>/dev/null || true)"; fi
   [ -n "$cur" ] || return 0
   # crontab 里常有口令/token：备份文件用 600，不要用默认 umask 落成 644
   if ( umask 077; printf '%s\n' "$cur" > "$_CRON_BAK" ) 2>/dev/null; then
@@ -2999,8 +3000,12 @@ manage_cron() {
       1|2) act=start; [ "$c" = 2 ] && act=stop
            read -rp "cron 表达式（分 时 日 月 周，例如 '0 8 * * 1-5' = 工作日 8 点）: " exp || continue
            [ "$(wc -w <<<"$exp")" -eq 5 ] || { log_err "需要 5 个字段"; _pause; continue; }
-           _backup_crontab
-           { crontab -l 2>/dev/null || true; echo "$exp PATH=$cron_path $SCRIPT_PATH $act >/dev/null 2>&1"; } | crontab -
+           # crontab 自己会校验表达式：被拒时原有任务不变，把它给的原因显示出来；写成功后再把旧内容存成备份
+           local old err; old=$(crontab -l 2>/dev/null || true)
+           if ! err=$({ [ -z "$old" ] || printf '%s\n' "$old"; echo "$exp PATH=$cron_path $SCRIPT_PATH $act >/dev/null 2>&1"; } | crontab - 2>&1); then
+             log_err "没有添加：crontab 不接受这个表达式（${err%%$'\n'*}）"; _pause; continue
+           fi
+           _backup_crontab "$old"
            log "已添加：$exp → ocm $act"; _pause ;;
       3) _backup_crontab
          { crontab -l 2>/dev/null | grep -vF "$SCRIPT_PATH" || true; } | crontab - 2>/dev/null || true

@@ -2784,8 +2784,9 @@ cmd_report() {
 # be dozens of jobs. The backup is made only when crontab is non-empty, and failing to write it does not block what follows.
 _CRON_BAK="/root/.oc_master-crontab.bak"
 _backup_crontab() {
+  # $1 = content to back up; defaults to the current crontab
   local cur=""
-  cur="$(crontab -l 2>/dev/null || true)"
+  if [ $# -gt 0 ]; then cur="$1"; else cur="$(crontab -l 2>/dev/null || true)"; fi
   [ -n "$cur" ] || return 0
   # crontab often contains passwords/tokens: the backup file uses 600, not 644 from the default umask
   if ( umask 077; printf '%s\n' "$cur" > "$_CRON_BAK" ) 2>/dev/null; then
@@ -2999,8 +3000,12 @@ manage_cron() {
       1|2) act=start; [ "$c" = 2 ] && act=stop
            read -rp "cron expression (min hour day month weekday, e.g. '0 8 * * 1-5' = weekdays at 8:00): " exp || continue
            [ "$(wc -w <<<"$exp")" -eq 5 ] || { log_err "5 fields are required"; _pause; continue; }
-           _backup_crontab
-           { crontab -l 2>/dev/null || true; echo "$exp PATH=$cron_path $SCRIPT_PATH $act >/dev/null 2>&1"; } | crontab -
+           # crontab validates the expression itself: when it refuses, existing jobs are untouched and its reason is shown; the old content is backed up once the write succeeded
+           local old err; old=$(crontab -l 2>/dev/null || true)
+           if ! err=$({ [ -z "$old" ] || printf '%s\n' "$old"; echo "$exp PATH=$cron_path $SCRIPT_PATH $act >/dev/null 2>&1"; } | crontab - 2>&1); then
+             log_err "Not added: crontab does not accept this expression (${err%%$'\n'*})"; _pause; continue
+           fi
+           _backup_crontab "$old"
            log "Added: $exp → ocm $act"; _pause ;;
       3) _backup_crontab
          { crontab -l 2>/dev/null | grep -vF "$SCRIPT_PATH" || true; } | crontab - 2>/dev/null || true
