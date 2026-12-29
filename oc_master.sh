@@ -3289,7 +3289,8 @@ nf_queue() { nf_drop; [ -n "${CFG[NOTIFY_CMD]}" ] || return 0; NF_PE=$1; NF_PM=$
 nf_after() { local n; n=$(_dur_to_s "${CFG[NOTIFY_AFTER]}") || n=600; [ "$n" -ge "$NOTIFY_AFTER_MIN" ] || n=$NOTIFY_AFTER_MIN; echo "$n"; }
 nf_why() {
   local w="隧道或代理异常"
-  if [ "$S_OCPID" = "-" ]; then w="连不上 VPN"
+  # 阶段不是 up 时，有进程也只是正在连，还没登录上
+  if [ "$S_OCPID" = "-" ] || [ "$NF_PH" != up ]; then w="连不上 VPN"
   elif [ "$CAND" = FALLBACK ]; then w="代理没有走 VPN"
   else case "$REASON" in "no-egress(extra"*) w="附加探测地址访问不了" ;; no-egress*) w="能登录，但出不了公网" ;; esac; fi
   [ ! -f "$FB_STATE_FILE" ] || w="$w，正在走回落代理"

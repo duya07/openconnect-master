@@ -7,12 +7,12 @@ if is_zh; then D="ocm：VPN 不通已超过"; L="（"; R="）"; WC="连不上 VP
 else D="ocm: VPN has been down for over"; L=" ("; R=")"; WC="cannot connect to the VPN"; WE="logged in, but no internet access"; WX="the extra probe URL is unreachable"; WF="the proxy is not using the VPN"; WO="tunnel or proxy problem"; WB=", using the fallback proxy"; REC="ocm: VPN is back, this outage lasted"; AUTH="ocm: username or password rejected, reconnecting stopped"; SF="ocm: automatic connection failed"; NR="ocm: VPN disconnected, the current settings do not reconnect"
   declare -A SW=([account]="cannot read the account" [netns]="cannot create the network namespace" [kill-switch]="cannot set up the kill switch" [routes]="cannot set up the SSH protection routes" [proxy]="cannot start the proxy"); fi
 # 场景每行：时刻 状态 阶段[@写入时刻] [选项...]。状态写 tick = 两次采样之间的轻量检查，不采样。
-# 选项：rp=时刻:TTY（重写 run.conf） fb=1|0（回落代理在用） why=原因 rc=N（之后通知命令的结果） cmd=0|1（有没有填命令） pid=-
+# 选项：rp=时刻:TTY（重写 run.conf） fb=1|0（回落代理在用） why=原因 rc=N（之后通知命令的结果） cmd=0|1（有没有填命令） jump=N（对时把时钟拨快 N 秒，开机秒数不变）
 sim() { # 场景。KEEP=1 接着上一次的状态文件（观察服务重启）；BOOT=名字 开机标识；AFTER=时长；CMD=空 表示没填
   printf '%s\n' "$1" > /tmp/scene; [ -n "${KEEP:-}" ] || rm -f "$W"/* "$RP" "$FB" /tmp/last; [ -n "${KEEP:-}" ] || echo 0 > /tmp/nrc
   : > /tmp/sent; echo "${BOOT:-A}" > /tmp/boot; settings ACCOUNT=1 "NOTIFY_CMD=${CMD-x}" "NOTIFY_AFTER=${AFTER:-10m}"
-  lib 'T0=1700000000; echo 0 > /tmp/clock; settings_load; N=0
-    now_s() { echo $((T0 + $(cat /tmp/clock))); }; up_s() { echo $((5000 + $(cat /tmp/clock))); }; nf_boot() { cat /tmp/boot; }
+  lib 'T0=1700000000; echo 0 > /tmp/clock; echo 0 > /tmp/jump; settings_load; N=0
+    now_s() { echo $((T0 + $(cat /tmp/clock) + $(cat /tmp/jump))); }; up_s() { echo $((5000 + $(cat /tmp/clock))); }; nf_boot() { cat /tmp/boot; }
     sleep() { :; }; svc_active() { return 1; }; snapshot() { :; }; disk_guard() { :; }; pgrep() { return 1; }
     notify_exec() { echo "$(cat /tmp/clock) $1 $2" >> /tmp/sent; return "$(cat /tmp/nrc)"; }
     settle() { [ -z "$NF_PID" ] || while builtin kill -0 "$NF_PID" 2>/dev/null; do command sleep 0.01; done; }
@@ -26,11 +26,11 @@ sim() { # 场景。KEEP=1 接着上一次的状态文件（观察服务重启）
         for o in $o; do case "$o" in
           rp=*) o=${o#rp=}; echo "#TTY=${o#*:}" > "$RUN_PROFILE"; touch -d "@$((T0+${o%:*}))" "$RUN_PROFILE" ;;
           fb=1) echo "1 192.0.2.1:1 x" > "$FB_STATE_FILE" ;; fb=0) rm -f "$FB_STATE_FILE" ;;
-          why=*) REASON=${o#why=} ;; rc=*) echo "${o#rc=}" > /tmp/nrc ;; cmd=0) CFG[NOTIFY_CMD]="" ;; cmd=1) CFG[NOTIFY_CMD]=x ;; esac; done
+          why=*) REASON=${o#why=} ;; jump=*) echo "${o#jump=}" > /tmp/jump ;; rc=*) echo "${o#rc=}" > /tmp/nrc ;; cmd=0) CFG[NOTIFY_CMD]="" ;; cmd=1) CFG[NOTIFY_CMD]=x ;; esac; done
         [ "$CAND" = tick ] || break
         notify_tick; settle
       done
-      S_E=$((T0+at)); S_OCAGE=500; S_SESS=500; ST_HAVE=1; ST_MODE=netns; LINE="ts st=$CAND"; S_EG="-"; S_GWTCP=5ms; S_GWIP=1.2.3.4; S_TUNIP=-; S_NAT=1; S_FWD=1; S_VETH=1; S_SOCKS=204; S_SOCKSMS=1; S_TPING=-; S_RX=-; S_TX=-; S_TUN=tun0; S_TUNST=UP; S_GWPING=-
+      S_E=$(now_s); S_OCAGE=500; S_SESS=500; ST_HAVE=1; ST_MODE=netns; LINE="ts st=$CAND"; S_EG="-"; S_GWTCP=5ms; S_GWIP=1.2.3.4; S_TUNIP=-; S_NAT=1; S_FWD=1; S_VETH=1; S_SOCKS=204; S_SOCKSMS=1; S_TPING=-; S_RX=-; S_TX=-; S_TUN=tun0; S_TUNST=UP; S_GWPING=-
     }
     src=$(declare -f _watch_loop | sed "s/left=.*end - .*/left=0;/"); [[ "$src" == *"left=0;"* ]] || exit 9
     eval "$src"; _watch_loop' >/tmp/sim.out 2>&1; local rc=$?; require "场景跑到了结尾（rc=$rc；$(tail -n1 /tmp/sim.out)）" [ $rc = 0 ]
@@ -82,6 +82,11 @@ check_eq "还在走回落代理：不算恢复，切回后才发" "630 outage 78
 sim "0 STOPPED starting
 $(seqs 30 30 600 'STOPPED connecting')"
 check_eq "从没连上过：从开始连接算起，也发" "600 outage" "$(ev_of)"
+sim "0 UP up
+30 DOWN reconnecting
+$(seqs 60 30 600 'DOWN reconnecting jump=3600')
+630 DOWN reconnecting"
+check_eq "故障中对时把时钟拨快 1 小时：不提前发，时长也不受影响" "630 outage $D 10m00s$L$WC$R" "$(sent)"
 AFTER=1m sim "0 DOWN up
 179 DOWN up
 180 DOWN up"
@@ -92,6 +97,7 @@ AFTER=3m sim $'0 UP up\n30 DOWN reconnecting fb=1\n230 DOWN reconnecting'; check
 why() { AFTER=3m sim "0 $1
 180 $1"; check_eq "原因：$2" "$D 3m00s$L$2$R" "$(cut -d' ' -f3- /tmp/sent)"; }
 why 'DEGRADED up why=no-egress(public:000)' "$WE"; why 'DEGRADED up why=no-egress(extra:000)' "$WX"; why 'FALLBACK up' "$WF"; why 'DEGRADED up' "$WO"
+for p in starting connecting reconnecting; do why "DEGRADED $p" "$WC"; done   # 有 openconnect 进程，但还没登录上
 
 # --- 停止 ---
 sim "0 UP up

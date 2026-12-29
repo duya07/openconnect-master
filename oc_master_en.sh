@@ -3289,7 +3289,8 @@ nf_queue() { nf_drop; [ -n "${CFG[NOTIFY_CMD]}" ] || return 0; NF_PE=$1; NF_PM=$
 nf_after() { local n; n=$(_dur_to_s "${CFG[NOTIFY_AFTER]}") || n=600; [ "$n" -ge "$NOTIFY_AFTER_MIN" ] || n=$NOTIFY_AFTER_MIN; echo "$n"; }
 nf_why() {
   local w="tunnel or proxy problem"
-  if [ "$S_OCPID" = "-" ]; then w="cannot connect to the VPN"
+  # While the phase is not up, a running process is only trying to connect and has not logged in
+  if [ "$S_OCPID" = "-" ] || [ "$NF_PH" != up ]; then w="cannot connect to the VPN"
   elif [ "$CAND" = FALLBACK ]; then w="the proxy is not using the VPN"
   else case "$REASON" in "no-egress(extra"*) w="the extra probe URL is unreachable" ;; no-egress*) w="logged in, but no internet access" ;; esac; fi
   [ ! -f "$FB_STATE_FILE" ] || w="$w, using the fallback proxy"
