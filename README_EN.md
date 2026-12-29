@@ -68,7 +68,7 @@ Three Running Modes | systemd-managed + Auto-Reconnect | Built-in Diagnostic Log
 
 ## 📦 System Requirements
 
-- **Operating System**: Debian/Ubuntu/CentOS/RHEL and other Linux distributions using **systemd** (**currently fully tested on Debian 12 only**; please verify other distributions yourself first)
+- **Operating System**: Debian/Ubuntu/CentOS/RHEL and other Linux distributions using **systemd** (tested on Debian 12 / 13 and Ubuntu 22.04 / 24.04; verify on other distributions first)
 - **Permissions**: root privileges required
 - **Network**: Internet access required
 - **Dependencies**: The script automatically detects and installs the required dependencies
