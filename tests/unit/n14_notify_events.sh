@@ -6,7 +6,7 @@ if is_zh; then D="ocm：VPN 不通已超过"; L="（"; R="）"; WC="连不上 VP
   declare -A SW=([account]="账户读取失败" [netns]="网络命名空间建不起来" [kill-switch]="断线保护设置失败" [routes]="SSH 保护路由设置失败" [proxy]="代理启动失败")
 else D="ocm: VPN has been down for over"; L=" ("; R=")"; WC="cannot connect to the VPN"; WE="logged in, but no internet access"; WX="the extra probe URL is unreachable"; WF="the proxy is not using the VPN"; WO="tunnel or proxy problem"; WB=", using the fallback proxy"; REC="ocm: VPN is back, this outage lasted"; AUTH="ocm: username or password rejected, reconnecting stopped"; SF="ocm: automatic connection failed"; NR="ocm: VPN disconnected, the current settings do not reconnect"
   declare -A SW=([account]="cannot read the account" [netns]="cannot create the network namespace" [kill-switch]="cannot set up the kill switch" [routes]="cannot set up the SSH protection routes" [proxy]="cannot start the proxy"); fi
-# 场景每行：时刻 状态 阶段[@写入时刻] [选项...]。状态写 tick = 两次采样之间的轻量检查，不采样。
+# 场景每行：时刻 状态 阶段[@写入时刻[+附注]] [选项...]。状态写 tick = 两次采样之间的轻量检查，不采样。
 # 选项：rp=时刻:TTY（重写 run.conf） fb=1|0（回落代理在用） why=原因 rc=N（之后通知命令的结果） cmd=0|1（有没有填命令） jump=N（对时把时钟拨快 N 秒，开机秒数不变）
 sim() { # 场景。KEEP=1 接着上一次的状态文件（观察服务重启）；BOOT=名字 开机标识；AFTER=时长；CMD=空 表示没填
   printf '%s\n' "$1" > /tmp/scene; [ -n "${KEEP:-}" ] || rm -f "$W"/* "$RP" "$FB" /tmp/last; [ -n "${KEEP:-}" ] || echo 0 > /tmp/nrc
@@ -21,7 +21,7 @@ sim() { # 场景。KEEP=1 接着上一次的状态文件（观察服务重启）
       while :; do
         N=$((N+1)); l=$(sed -n "${N}p" /tmp/scene); [ -n "$l" ] || { builtin kill -TERM $$; exit; }
         read -r at CAND ph o <<<"$l"; echo "$at" > /tmp/clock
-        case "$ph" in none) rm -f "$PHASE_FILE" ;; *@*) echo "${ph%@*} $((T0+${ph#*@}))" > "$PHASE_FILE" ;; *) echo "$ph $((T0+1))" > "$PHASE_FILE" ;; esac
+        case "$ph" in none) rm -f "$PHASE_FILE" ;; *@*+*) echo "${ph%@*} $((T0+$(o=${ph#*@}; echo "${o%+*}"))) ${ph#*+}" > "$PHASE_FILE" ;; *@*) echo "${ph%@*} $((T0+${ph#*@}))" > "$PHASE_FILE" ;; *) echo "$ph $((T0+1))" > "$PHASE_FILE" ;; esac
         case "$CAND" in UP) REASON=""; S_OCPID=100 ;; DEGRADED) REASON="gost-gone"; S_OCPID=100 ;; FALLBACK) REASON="x"; S_OCPID=100 ;; *) REASON=""; S_OCPID="-" ;; esac
         for o in $o; do case "$o" in
           rp=*) o=${o#rp=}; echo "#TTY=${o#*:}" > "$RUN_PROFILE"; touch -d "@$((T0+${o%:*}))" "$RUN_PROFILE" ;;
@@ -151,6 +151,14 @@ sim $'0 STOPPED none\n10 STOPPED connecting rp=5:1\n130 STOPPED failed:auth@126'
 sim $'0 STOPPED none\n10 STOPPED connecting rp=5:0\n60 STOPPED failed:auth@50'; check_eq "定时任务启动后马上失败：发" "60 auth" "$(ev_of)"
 for k in "${!SW[@]}"; do sim $'0 STOPPED none\n10 STOPPED starting\n30 STOPPED failed:'"$k@20"; check_eq "开机自连失败（$k）" "30 start-failed $SF$L${SW[$k]}$R" "$(sent)"; done
 sim $'0 UP up rp=-9:1\n30 DOWN up\n40 STOPPED stopped:no-reconnect@38\n160 STOPPED stopped:no-reconnect@38'; check_eq "不自动重连：立即发" "40 outage $NR" "$(sent)"
+# 不自动重连：终端上启动、从没连上过、120 秒内，三条都满足才不发
+nr() { sim "0 STOPPED none
+10 STOPPED connecting rp=5:$1
+130 STOPPED stopped:no-reconnect@$2"; }
+nr 1 50+never-up; check_eq "不自动重连，终端启动后没连上过：不发" "" "$(sent)"; check "也不算发过" grep -qx 'DONE=' "$NS"
+nr 1 65; check_eq "不自动重连，终端启动、连上后 60 秒断开：照发" "130 outage $NR" "$(sent)"
+nr 0 50+never-up; check_eq "不自动重连，定时任务启动、没连上过：照发" "130 outage $NR" "$(sent)"
+nr 1 126+never-up; check_eq "不自动重连，终端启动后 121 秒才失败：照发" "130 outage $NR" "$(sent)"
 sim "0 UP up
 $(seqs 30 30 630 'DOWN reconnecting')
 660 STOPPED failed:auth@650

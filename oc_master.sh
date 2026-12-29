@@ -1796,7 +1796,7 @@ _teardown_session() {
 #  VPN 进程属于 systemd，与登录会话无关：关掉 SSH 不会连带杀掉 gost/socat/openconnect。
 # ============================================================================
 svc_active() { systemctl is-active --quiet "$SVC_MAIN" 2>/dev/null; }
-set_phase() { mkdir -p "$RUN_DIR"; printf '%s %s\n' "$1" "$(now_s)" > "$PHASE_FILE.tmp" && mv -f "$PHASE_FILE.tmp" "$PHASE_FILE"; }
+set_phase() { mkdir -p "$RUN_DIR"; printf '%s %s%s\n' "$1" "$(now_s)" "${2:+ $2}" > "$PHASE_FILE.tmp" && mv -f "$PHASE_FILE.tmp" "$PHASE_FILE"; }
 get_phase() { awk '{print $1; exit}' "$PHASE_FILE" 2>/dev/null || true; }
 get_phase_since() { awk '{print $2; exit}' "$PHASE_FILE" 2>/dev/null || true; }
 
@@ -2494,7 +2494,9 @@ _supervise() {
   _teardown_session >/dev/null 2>&1
   rm -f "$RESTART_REQ" "$PLANNED_REQ" "$PID_FILE" "$EGRESS_BAD"
   ev "SUP stop reason=${PAUSED_REASON:-requested} sessions=$SESSION_N"
-  set_phase "${PAUSED_REASON:-stopped}"
+  # 自动重连关着、这次又从没连上过：在阶段后面记一笔。观察服务据此判断要不要通知
+  local note=""; [ "$PAUSED_REASON" != stopped:no-reconnect ] || [ "$EVER_UP" = 1 ] || note=never-up
+  set_phase "${PAUSED_REASON:-stopped}" "$note"
   sup_log "已停止（${PAUSED_REASON:-requested}）"
   exit 0
 }
@@ -3298,15 +3300,17 @@ nf_why() {
 }
 # 停止类事件。$1=阶段那一行 $2=这次是不是在终端上启动的（1/0）
 nf_stop_event() {
-  local ph=${1%% *} at=${1#* } w
+  local ph at note w seen=0; read -r ph at note <<<"$1"
   case " $NF_DONE " in *" $ph "*) return 0 ;; esac
+  # 终端上启动、120 秒内就失败：用户已经在屏幕上看到了
+  if [ "$2" = 1 ] && [[ "$at" =~ ^[0-9]+$ ]] && [ $((at - NF_RP)) -le 120 ]; then seen=1; fi
   case "$ph" in
-    stopped:no-reconnect) nf_queue outage "ocm：VPN 已断开，当前设置不会自动重连" "$ph"; return 0 ;;
-    failed:*) ;;
+    # 连上过又断的照发：那时屏幕上写的是「VPN 已连接」
+    stopped:no-reconnect) if [ $seen = 1 ] && [ "$note" = never-up ]; then return 0; fi
+      nf_queue outage "ocm：VPN 已断开，当前设置不会自动重连" "$ph"; return 0 ;;
+    failed:*) [ $seen = 0 ] || return 0 ;;
     *) return 0 ;;
   esac
-  # 终端上启动、120 秒内就失败：用户已经在屏幕上看到了
-  if [ "$2" = 1 ] && [[ "$at" =~ ^[0-9]+$ ]] && [ $((at - NF_RP)) -le 120 ]; then return 0; fi
   case "${ph#failed:}" in
     auth) nf_queue auth "ocm：账号或密码被拒，已停止重连" "$ph"; return 0 ;;
     account) w="账户读取失败" ;;
