@@ -1796,6 +1796,8 @@ _teardown_session() {
 #  The VPN processes belong to systemd, not the login session: closing SSH does not take gost/socat/openconnect down with it.
 # ============================================================================
 svc_active() { systemctl is-active --quiet "$SVC_MAIN" 2>/dev/null; }
+# Running, or crashed and waiting for systemd to bring it back (during RestartSec it does not count as active). Stop must check this, or the VPN comes back after "stopped"
+svc_busy() { svc_active && return 0; case "$(systemctl is-active "$SVC_MAIN" 2>/dev/null)" in activating|deactivating|reloading) return 0 ;; esac; return 1; }
 set_phase() { mkdir -p "$RUN_DIR"; printf '%s %s%s\n' "$1" "$(now_s)" "${2:+ $2}" > "$PHASE_FILE.tmp" && mv -f "$PHASE_FILE.tmp" "$PHASE_FILE"; }
 get_phase() { awk '{print $1; exit}' "$PHASE_FILE" 2>/dev/null || true; }
 get_phase_since() { awk '{print $2; exit}' "$PHASE_FILE" 2>/dev/null || true; }
@@ -2695,7 +2697,7 @@ start_result() {
 cmd_stop() {
   check_root
   ev "MARK ocm stop: manual stop by=${SUDO_USER:-$(id -un)}"
-  if svc_active || [ "$(get_phase)" = reconnecting ]; then
+  if svc_busy || [ "$(get_phase)" = reconnecting ]; then
     log_info "Stopping (openconnect logout may take a few seconds)..."
     systemctl stop "$SVC_MAIN" 2>/dev/null || true
   fi
@@ -2705,7 +2707,7 @@ cmd_stop() {
   fi
   rm -f "$RESTART_REQ" "$EGRESS_BAD"
   # Only after stopping, and only if it really stopped: otherwise the failsafe job has to stay
-  if ! svc_active && ! is_vpn_running; then
+  if ! svc_busy && ! is_vpn_running; then
     failsafe_cancel || true
     # After the supervisor was killed the phase stays at up, which would count as an outage. Keep failed:*, the checkup needs it
     case "$(get_phase)" in stopped|stopped:*|failed:*) ;; *) set_phase stopped ;; esac

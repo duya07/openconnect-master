@@ -1796,6 +1796,8 @@ _teardown_session() {
 #  VPN 进程属于 systemd，与登录会话无关：关掉 SSH 不会连带杀掉 gost/socat/openconnect。
 # ============================================================================
 svc_active() { systemctl is-active --quiet "$SVC_MAIN" 2>/dev/null; }
+# 还在运行，或异常退出后正等着被 systemd 拉起（RestartSec 那 10 秒里 is-active 不算 active）。停止要看这个，否则会显示已停止、随后又自己连上
+svc_busy() { svc_active && return 0; case "$(systemctl is-active "$SVC_MAIN" 2>/dev/null)" in activating|deactivating|reloading) return 0 ;; esac; return 1; }
 set_phase() { mkdir -p "$RUN_DIR"; printf '%s %s%s\n' "$1" "$(now_s)" "${2:+ $2}" > "$PHASE_FILE.tmp" && mv -f "$PHASE_FILE.tmp" "$PHASE_FILE"; }
 get_phase() { awk '{print $1; exit}' "$PHASE_FILE" 2>/dev/null || true; }
 get_phase_since() { awk '{print $2; exit}' "$PHASE_FILE" 2>/dev/null || true; }
@@ -2695,7 +2697,7 @@ start_result() {
 cmd_stop() {
   check_root
   ev "MARK ocm stop: 人工停止 by=${SUDO_USER:-$(id -un)}"
-  if svc_active || [ "$(get_phase)" = reconnecting ]; then
+  if svc_busy || [ "$(get_phase)" = reconnecting ]; then
     log_info "正在停止（openconnect 登出可能需要几秒）..."
     systemctl stop "$SVC_MAIN" 2>/dev/null || true
   fi
@@ -2705,7 +2707,7 @@ cmd_stop() {
   fi
   rm -f "$RESTART_REQ" "$EGRESS_BAD"
   # 放在停完之后，并确认真的停了：没停掉时保底任务要留着
-  if ! svc_active && ! is_vpn_running; then
+  if ! svc_busy && ! is_vpn_running; then
     failsafe_cancel || true
     # supervisor 被强杀过时，阶段会停在 up，会被当成故障。failed:* 留着，体检要用
     case "$(get_phase)" in stopped|stopped:*|failed:*) ;; *) set_phase stopped ;; esac
