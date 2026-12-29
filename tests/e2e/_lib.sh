@@ -63,8 +63,9 @@ gw_restart() { gw 'pkill -9 -x ocserv; pkill -9 ocserv; true'; }
 via_proxy() { cl "curl -s --max-time 8 -x socks5h://127.0.0.1:8585 http://${1:-www.example.com}/" 2>/dev/null; }
 proxy_via_vpn() { [[ "$(via_proxy "${1:-}")" == 10.77.0.* ]]; }
 # 回落代理：监听在 GW_IP2（和"公网"、网关都不同的地址）。同一端口再调用一次就是重新开起来
-fb_proxy() { gw "ip addr add $GW_IP2/32 dev lo 2>/dev/null; gost -L socks5://$GW_IP2:$1 >/dev/null 2>&1 & sleep 1; kill -0 \$!" || error "网关上的回落代理起不来"; }
-fb_proxy_off() { gw "pkill -f 'gost -L socks5://$GW_IP2:$1'"; }
+fb_proxy() { # 端口 [用户:密码]
+  gw "ip addr add $GW_IP2/32 dev lo 2>/dev/null; gost -L socks5://${2:+$2@}$GW_IP2:$1 >/dev/null 2>&1 & sleep 1; kill -0 \$!" || error "网关上的回落代理起不来"; }
+fb_proxy_off() { gw "pkill -f 'gost -L socks5://.*$GW_IP2:$1'"; }
 proxies() { printf '%s\n' "$@" | docker exec -i "$CL" bash -c 'cat > /etc/oc-master/proxies.conf; chmod 600 /etc/oc-master/proxies.conf'; }
 cl_lib() { cl 'sed "\$d" /opt/ocm/oc_master.sh > /opt/ocm/lib.sh'; }
 # 隧道里连不上公网，DNS 和网关照常

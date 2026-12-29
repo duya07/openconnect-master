@@ -13,9 +13,13 @@ sleep 3; check "没测通之前不切回" fb_why_is down; check "登录着也走
 check "连续 3 次不通 → 原因改为 egress" wait_for 60 fb_why_is egress; check "supervisor 自己写了 egress-bad" clq "[ -e $BADF ]"; check_eq "egress-bad 权限 600" 600 "$(cl "stat -c %a $BADF")"
 check_eq "没有为此切换过" 1 "$(n_events ' SUP fallback off ')"; check "还走回落代理" via_fb
 
+# 掉线期间观察服务写下了 egress-bad（这里手工写）：接着用，原因改成 egress
+gw 'iptables -F INPUT'; require "VPN 恢复后切回" wait_for 100 fb_none; drop_vpn; require "第三次掉线 → 接通" wait_for 30 fb_why_is down; cl "echo '1 test' > $BADF"; check "掉线中见到 egress-bad → 原因改为 egress" wait_for 8 fb_why_is egress; check_eq "改原因的事件" 2 "$(n_events ' SUP fallback reason-changed .*from=down reason=egress')"
+no_public; vpn_back; require "再次登录" wait_for 90 phase_is up; sleep 3; check "登录后保持回落" fb_why_is egress
+
 # supervisor 被强杀，systemd 再拉起（替身不会自动拉起，这里手动）：重新登录后马上接上
 cl 'kill -9 $(cat /run/ocmtest-svc/ocm.service.pid)'; sleep 1; check "强杀后故障记录还在" clq "[ -e $BADF ]"; N=$(n_events ' SUP fallback on '); cl 'systemctl start ocm.service'
-require "拉起后重新登录" wait_for 60 phase_is up; check "登录后马上接上" wait_for 8 fb_why_is egress; check_eq "新接通的原因是 egress" $((N+1)) "$(n_events ' SUP fallback on ')"; check "又走回落代理" wait_for 5 via_fb; T_B=$(now)
+require "拉起后重新登录" wait_for 60 phase_is up; check "登录后马上接上" wait_for 8 fb_why_is egress; check_eq "新接通的原因是 egress" $((N+1)) "$(n_events ' SUP fallback on ')"; check "又走回落代理" wait_for 5 via_fb
 
 # 探测进行中停止
 probing() { clq "pgrep -f 'curl.*http_code' >/dev/null"; }; stopping() { [[ "$(phase)" == stop* ]]; }
@@ -35,8 +39,8 @@ gw 'iptables -D INPUT -p tcp --dport 2001:2006 -j DROP'
 proxies "甲|socks5|$GW_IP2|1080"; sup_start; require "再连上" wait_for 30 phase_is up; cl "echo '1 test' > $BADF"; require "接通" wait_for 20 fb_why_is egress
 cl 'ocm config set EGRESS_CHECK off' >/dev/null 2>&1; check "改成不检查 → 几秒内切回" wait_for 6 fb_none; check "egress-bad 也删掉" clq "[ ! -e $BADF ]"; check_eq "事件写明为什么切回" 1 "$(n_events ' SUP fallback off reason=egress cause=check-not-public ')"
 cl "echo '1 test' > $BADF"; sleep 5; check "不看公网时不接通" fb_none
-drop_vpn; require "这时普通掉线仍接通" wait_for 30 fb_why_is_any; vpn_back; require "登录" wait_for 90 phase_is up; check "登录即切回，不等测通" wait_for 4 fb_none
-check_eq "全程出口都不是本机" "" "$(ask "$T_A" "$T_B" | grep -v "^FAIL$\|^10\.77\.0\.\|^${INET_IP//./\\.}\$" | sort | uniq -c)"
+drop_vpn; require "这时普通掉线仍接通" wait_for 30 fb_why_is_any; vpn_back; require "登录" wait_for 90 phase_is up; check "登录即切回，不等测通" wait_for 4 fb_none; T_C=$(now)
+leg "全程（掉线、强杀、停止、改设置）" "$T_A" "$T_C" FAIL FB VPN
 
 # 断线保护是「开」或「关」：有 egress-bad 也绝不接通
 for k in on off; do

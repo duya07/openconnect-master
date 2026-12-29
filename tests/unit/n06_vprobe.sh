@@ -35,6 +35,10 @@ D=$(D); check_lacks "回落中、VPN 不通：体检不说能访问公网" "$OK"
 touch /tmp/vpn-ok
 check_eq "回落中、VPN 通：启动自测成功" 0 "$(P)"; check_eq "回落中、VPN 通：观察服务记通" "1 204 - - 0" "$(S)"
 check_has "回落中：启动结果里的出口是 VPN 的，不是回落代理的" "$EGT" "$(R)"; check_eq "回落中：查出口也不经对外端口" 0 "$(hosted)"
+# 出口检查改成不看公网：回落还没停的这一刻，观察服务不测 VPN、不报出口故障
+rm -f /tmp/vpn-ok; settings ACCOUNT=1 SOCKS_PORT=8585 EGRESS_CHECK=off
+check_eq "回落中、不检查出口：观察服务不判出口" "- 0" "$(run 'gw_host() { :; }; FORCE_EGRESS=1; sample >/dev/null 2>&1; echo "$S_EGOK $(grep -c no-egress <<<"$REASON")"')"; check_eq "回落中、不检查出口：一个请求都不发" "" "$(cat /tmp/req)"
+settings ACCOUNT=1 SOCKS_PORT=8585
 # 测的途中才接通回落：刚才那次成功不算数
 rm -f /tmp/vpn-ok "$FB"; printf '#!/bin/bash\necho "1 192.0.2.9:1080 bak" > %s\n' "$FB" > /tmp/hook; chmod +x /tmp/hook
 check_eq "测的途中接通了回落：重测，不当作 VPN 通" 1 "$(P)"
