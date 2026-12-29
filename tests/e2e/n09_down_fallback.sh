@@ -21,8 +21,8 @@ no_public; vpn_back; require "再次登录" wait_for 90 phase_is up; sleep 3; ch
 cl 'kill -9 $(cat /run/ocmtest-svc/ocm.service.pid)'; sleep 1; check "强杀后故障记录还在" clq "[ -e $BADF ]"; N=$(n_events ' SUP fallback on '); cl 'systemctl start ocm.service'
 require "拉起后重新登录" wait_for 60 phase_is up; check "登录后马上接上" wait_for 8 fb_why_is egress; check_eq "新接通的原因是 egress" $((N+1)) "$(n_events ' SUP fallback on ')"; check "又走回落代理" wait_for 5 via_fb
 
-# 探测进行中停止
-probing() { clq "pgrep -f 'curl.*http_code' >/dev/null"; }; stopping() { [[ "$(phase)" == stop* ]]; }
+# 探测进行中停止。找进程的写法带方括号，免得匹配到 pgrep 自己的命令行
+probing() { clq "pgrep -f '[c]url.*http_code' >/dev/null"; }; stopping() { [[ "$(phase)" == stop* ]]; }
 require "正在探测" wait_for 40 probing; T0=$(cl 'date +%s%N'); docker exec -d "$CL" ocm stop; until stopping; do sleep 0.1; [ $SECONDS -lt 600 ] || break; done; T1=$(cl 'date +%s%N')
 MS=$(( (T1-T0)/1000000 )); check "探测途中停止：2 秒内开始停（${MS} 毫秒）" [ $MS -le 2000 ]; check "停下来了" wait_for 30 phase_is stopped; sleep 1
 left() { cl "ls -A /run/oc-master | grep -v '^run.conf\$\|^phase\$\|^launch\|^watch\|^oc-session.log\$'; ls /run/netns 2>/dev/null; pgrep -a 'gost|curl|socat|openconnect' | grep -v 'ip.test\|8585 http'; ip link show | grep -o 'veth_ocm[a-z_]*'; iptables-save | grep 'ocm\|192.168.200'"; }
@@ -30,7 +30,7 @@ check_eq "停后没有残留的文件、进程、网卡、规则" "" "$(left)"
 
 # 代理黑洞、正在挨个试的时候停止。这次直接停服务，不经过 ocm stop：残留要由 supervisor 自己清干净
 for i in 1 2 3 4 5 6; do echo "黑$i|socks5|$GW_IP2|$((2000+i))"; done | docker exec -i "$CL" bash -c 'cat > /etc/oc-master/proxies.conf'; gw "iptables -I INPUT -p tcp --dport 2001:2006 -j DROP"
-sup_start; require "又连上" wait_for 30 phase_is up; cl "echo '1 test' > $BADF"; picking() { clq "pgrep -f 'dev/tcp/$GW_IP2/200' >/dev/null"; }; require "正在挨个试代理" wait_for 20 picking
+sup_start; require "又连上" wait_for 30 phase_is up; cl "echo '1 test' > $BADF"; picking() { clq "pgrep -f '[d]ev/tcp/$GW_IP2/200' >/dev/null"; }; require "正在挨个试代理" wait_for 20 picking
 T0=$(cl 'date +%s%N'); docker exec -d "$CL" systemctl stop ocm.service; until stopping; do sleep 0.1; [ $SECONDS -lt 600 ] || break; done; MS=$(( ($(cl 'date +%s%N')-T0)/1000000 )); check "试代理途中停止：2 秒内开始停（${MS} 毫秒）" [ $MS -le 2000 ]
 check "也停下来了" wait_for 30 phase_is stopped; sleep 1; check_eq "停后同样没有残留" "" "$(left)"
 gw 'iptables -D INPUT -p tcp --dport 2001:2006 -j DROP'

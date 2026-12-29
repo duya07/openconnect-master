@@ -2423,7 +2423,8 @@ _supervise() {
         sup_check_children; sup_planned_check; fb_up_tick; interval=3
         if [ "$PLANNED_SENT" -gt 0 ] || [ -n "$FB_PROBE" ] || { [ "$FB_ACTIVE" = 1 ] && [ "$FB_WHY" = down ]; }; then interval=1; fi
       fi
-      sleep "$interval" & wait $! 2>/dev/null
+      # a stop signal may have arrived during the steps above: do not sleep then, go and stop
+      [ "$SUP_STOP" = 1 ] || { sleep "$interval" & wait $! 2>/dev/null; }
     done
     [ "$SUP_STOP" = 1 ] && break
     wait "$OC_PID" 2>/dev/null; rc=$?
