@@ -9,7 +9,7 @@ f() { cl "bash /tests/e2e/fb_ctl.sh $1" 2>/dev/null | tail -n1; }
 require "对照：没有回落时能上网" [ "$(f probe)" = "0 204" ]
 no_public; f on >/dev/null; require "对照：经对外端口测到的是回落代理，是通的" [ "$(f host)" = "0 204" ]
 check_eq "从 netns 测：不通" "1 000" "$(f probe)"; check_eq "观察服务：不通" "0 no-egress(public:000)" "$(f sample)"; check_eq "启动自测：不通" 1 "$(f start)"
-check_has "体检：说清 VPN 出不了公网" "❌ VPN 能解析域名，但连不上公网：" "$(cl 'ocm doctor 2>&1')"
+check_has "体检：说清 VPN 出不了公网" "❌ VPN 没有给公网出口。" "$(cl 'ocm doctor 2>&1')"
 gw 'iptables -F INPUT'
 check_eq "VPN 恢复、回落还接着：从 netns 测是通的" "0 204" "$(f probe)"; check_eq "观察服务：正常" "1 " "$(f sample)"; check_eq "启动自测：通" 0 "$(f start)"
 A=$(cl 'cat /tmp/args.log'); require "记到了 netns 里的 curl" grep -q 'netns exec .*curl -K -' <<<"$A"

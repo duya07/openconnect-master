@@ -12,7 +12,7 @@ check "接通的事件写明原因" [ "$(n_events ' SUP fallback on proxy=甲 .*
 check "对应的 egress-bad 在" clq "[ -e $BADF ]"; check "经代理能上网了，走的是回落代理" via_fb; T_ON=$(now)
 require "重新登录成功" wait_for 60 session_up 2; sleep 12
 check "重新登录后保持回落" fb_why_is egress; check "阶段是已连接" phase_is up; check "仍走回落代理" via_fb
-D=$(cl 'ocm doctor 2>&1'); check_has "体检：说清 VPN 卡在哪" "❌ VPN 能解析域名，但连不上公网：" "$D"; check_has "体检：说现在走谁" "➖ 现在走回落代理：甲" "$D"; check_lacks "体检：不说能访问公网" "能访问公网" "$D"
+D=$(cl 'ocm doctor 2>&1'); check_has "体检：说清 VPN 卡在哪" "❌ VPN 没有给公网出口。" "$D"; check_has "体检：说现在走谁" "➖ 现在走回落代理：甲" "$D"; check_lacks "体检：不说能访问公网" "能访问公网" "$D"
 S=$(cl 'ocm status 2>&1'); check_has "ocm status：出不了公网、走回落代理" "出不了公网，正在走回落代理：" "$S"; check_lacks "ocm status：不再说已登录但" "已登录，但" "$S"
 check_eq "没有切回过" 0 "$(n_events ' SUP fallback off ')"
 

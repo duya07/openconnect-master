@@ -219,9 +219,7 @@ ocm doctor        # needs root; also option 12 in the main menu
 It checks the configuration, dependencies, network, gateway, port, forwarding and the VPN itself, one line each, with what to do below every problem. It changes nothing, shows no passwords and finishes within 30 seconds. For example, when the VPN logs in but has no internet:
 
 ```text
-❌ The VPN resolves names but cannot reach
-   the internet: maybe internal-only access,
-   or the account permissions changed.
+❌ The VPN provides no internet access.
    → Internal network only?
      Set [Egress check] to
      [Extra probe URL only] with an internal

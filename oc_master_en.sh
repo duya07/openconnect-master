@@ -4192,9 +4192,8 @@ _doc_vpn() {
   if wait $p1; then dns=1; fi
   if wait $p2; then tcp=1; fi
   case "$dns$tcp" in
-    10) _doc E "The VPN resolves names but cannot reach\vthe internet: maybe internal-only access,\vor the account permissions changed." "$DOC_INTRA" ;;
     01) _doc E "The VPN has internet, but DNS lookups\vfail." "maybe the DNS servers from the VPN;\vtry ocm restart first" ;;
-    00) _doc E "The VPN provides no internet access." "$DOC_INTRA" ;;
+    10|00) _doc E "The VPN provides no internet access." "$DOC_INTRA" ;;
     *) if [ "$EG_CODE" = 000 ]; then _doc E "The VPN itself has internet, but access\vthrough the proxy fails." "try ocm restart"
        else _doc E "The VPN reaches the internet, but the\vtest page returned $EG_CODE: maybe a web\vlogin is required first."; fi ;;
   esac
