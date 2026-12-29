@@ -4192,7 +4192,7 @@ _doc_vpn() {
   if wait $p1; then dns=1; fi
   if wait $p2; then tcp=1; fi
   case "$dns$tcp" in
-    10) _doc E "VPN 能解析域名，但连不上公网：\v可能只允许访问校内，或账号权限变了。" "$DOC_INTRA" ;;
+    10) _doc E "VPN 能解析域名，但连不上公网：\v可能只允许访问内网，或账号权限变了。" "$DOC_INTRA" ;;
     01) _doc E "VPN 能上网，但域名解析失败。" "可能是 VPN 下发的 DNS 有问题；\v先重启试试：ocm restart" ;;
     00) _doc E "VPN 没有给公网出口。" "$DOC_INTRA" ;;
     *) if [ "$EG_CODE" = 000 ]; then _doc E "VPN 本身能上网，但经代理访问失败。" "重启试试：ocm restart"

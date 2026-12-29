@@ -220,7 +220,7 @@ It checks the configuration, dependencies, network, gateway, port, forwarding an
 
 ```text
 ❌ The VPN resolves names but cannot reach
-   the internet: maybe campus-only access,
+   the internet: maybe internal-only access,
    or the account permissions changed.
    → Internal network only?
      Set [Egress check] to
@@ -320,7 +320,7 @@ No field may contain `|`. See also [examples/vpn_accounts.example](examples/vpn_
 
 With the kill switch set to `proxy`, **new connections** to the proxy (SOCKS5 and HTTP) go through a proxy you specify while the VPN is down or reconnecting; as soon as the VPN recovers, new connections switch back to the VPN. Connections established during fallback are not cut by the switch back.
 
-The fallback proxy is also used when the VPN logs in but has no internet access (for example, a campus VPN that only allows internal sites), and it stays in use after logging in again. The VPN itself is then tested every 30 seconds, and traffic switches back after 2 successes in a row. This needs `AUTO_RECONNECT` and `WATCH` on, `EGRESS_CHECK=auto`, and a VPN that takes all traffic; with the extra URL only, a split tunnel, or the check off, the VPN is used as soon as it logs in. With `WATCH` off, the fallback proxy only stays in use when the VPN dropped and still has no internet access after logging in again.
+The fallback proxy is also used when the VPN logs in but has no internet access (for example, a VPN that only allows internal sites), and it stays in use after logging in again. The VPN itself is then tested every 30 seconds, and traffic switches back after 2 successes in a row. This needs `AUTO_RECONNECT` and `WATCH` on, `EGRESS_CHECK=auto`, and a VPN that takes all traffic; with the extra URL only, a split tunnel, or the check off, the VPN is used as soon as it logs in. With `WATCH` off, the fallback proxy only stays in use when the VPN dropped and still has no internet access after logging in again.
 
 If no proxy is reachable it behaves like `on`: connections fail outright and **never** use the VPS's own egress. Netns mode only, and gost v3 is required (if the machine already had v2, upgrade it first; otherwise the proxy simply fails while the VPN is down).
 
