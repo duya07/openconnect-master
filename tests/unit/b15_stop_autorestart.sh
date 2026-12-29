@@ -13,4 +13,12 @@ for st in active activating deactivating; do
 done
 run inactive; check_eq "服务本来就没运行：不多此一举" 0 "$(stops)"
 touch /tmp/stuck; run activating; check_eq "没停掉、还会被拉起：不写 stopped" "up 1" "$(cat $PH)"
+# 同一段时间里改账户和设置：服务马上会带着旧序号、旧设置起来，所以照"正在运行"处理
+printf '#!/bin/bash\n[ "$1" = is-active ] || exit 0\n[[ " $* " == *" --quiet "* ]] || echo activating\nexit 3\n' > /usr/local/bin/systemctl; chmod +x /usr/local/bin/systemctl
+if is_zh; then R="重启后生效"; else R="after a restart"; fi
+accounts 'A|u1|p1|a.example.com|' 'B|u2|p2|b.example.com|'; settings ACCOUNT=2
+S=$(sha256sum "$ACC"); ui manage_accounts '4\n1\nx0\n'; check_eq "等着被拉起：删除账户被拒" "$S" "$(sha256sum "$ACC")"
+ui 'account_set_default 1' ''; check_has "等着被拉起：改默认账户提示重启" "$R" "$UI_OUT"
+ui 'account_edit 1' 'N\n\n\n\n\n\n'; check_has "等着被拉起：修改账户提示重启" "$R" "$UI_OUT"
+check_has "等着被拉起：改设置提示重启" "$R" "$(bash "$OCM" config set MTU 1300 2>&1)"
 finish

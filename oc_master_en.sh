@@ -735,7 +735,7 @@ EOT
       3) _account_pick "Number to make default (Enter = back): " || continue
          account_set_default "$ACC_PICK"; _pause "Press any key to continue";;
       4) # Deleting while running shifts the indexes: a restart after a crash reloads by index and would use the wrong account
-         if svc_active || is_vpn_running; then log_err "The VPN is running. Stop it before deleting an account."; _pause "Press any key to continue"; continue; fi
+         if svc_busy || is_vpn_running; then log_err "The VPN is running. Stop it before deleting an account."; _pause "Press any key to continue"; continue; fi
          _account_pick "Number to delete (Enter = back): " || continue
          if _account_rewrite "$ACC_PICK"; then log "Deleted"; _account_after_delete "$ACC_PICK"
          else log_err "Delete failed: cannot write the temporary file."; fi; _pause "Press any key to continue";;
@@ -804,7 +804,7 @@ account_edit() {
   case "$nd$nu$np$nh$ng" in *"|"*) log_err "No field may contain the | character"; return 1 ;; esac
   _account_rewrite "$n" "$nd|$nu|$np|$nh|$ng${npr:+|$npr}" || { log_err "Edit failed: cannot write the temporary file."; return 1; }
   log "Changed: $nd"
-  svc_active || is_vpn_running || return 0
+  svc_busy || is_vpn_running || return 0
   use=$(sed -n 's/^ACCOUNT_INDEX=//p' "$STATE_FILE" 2>/dev/null || true)
   if ! [[ "$use" =~ ^[0-9]+$ ]] || [ $((use + 1)) = "$n" ]; then echo "Takes effect after a restart (ocm restart)."; fi
 }
@@ -812,7 +812,7 @@ account_set_default() {
   local old; settings_load; old=${CFG[ACCOUNT]}
   if [ "$old" != "$1" ]; then CFG[ACCOUNT]=$1; settings_save; _cfg_ev ACCOUNT "$old" "$1"; fi
   log "Default account: $(account_field "$1" 1)"
-  [ "$old" != "$1" ] && { svc_active || is_vpn_running; } || return 0
+  [ "$old" != "$1" ] && { svc_busy || is_vpn_running; } || return 0
   echo "Takes effect after a restart (ocm restart)."
 }
 # After deleting account $1, keep the default pointing at the same account; if the default itself was deleted, use the first
@@ -2595,7 +2595,7 @@ failsafe_cancel() {
 cmd_start() { # $1=1 interactive confirmation  $2=1 restart: the running session is stopped only after confirmation and checks have passed
   local interactive="${1:-0}" restart="${2:-0}" rc=0
   check_root
-  if [ "$restart" = 1 ]; then svc_active || is_vpn_running || restart=0
+  if [ "$restart" = 1 ]; then svc_busy || is_vpn_running || restart=0
   elif svc_active; then log_err "VPN is already running (phase: $(get_phase)). To change settings use ocm restart."; return 3
   elif is_vpn_running; then log_err "Found an openconnect not managed by systemd (pid $(cat "$PID_FILE" 2>/dev/null), possibly started by an old version). Run ocm stop first to clean up."; return 3; fi
   settings_load; apply_overrides
@@ -3927,7 +3927,7 @@ settings_edit_item() {
 }
 _settings_restart_note() {
   [ "$2" = cfg ] || return 0
-  case "$SET_NEEDS_RESTART" in *" $1 "*) svc_active && log_warn "VPN is running: this change takes effect after a restart (menu 2 or ocm restart).";; esac
+  case "$SET_NEEDS_RESTART" in *" $1 "*) svc_busy && log_warn "VPN is running: this change takes effect after a restart (menu 2 or ocm restart).";; esac
   return 0
 }
 
@@ -4491,8 +4491,8 @@ cmd_config() {
          log "$2 = $( [ "$2" = SOCKS_PASS ] && echo '****' || cfg_label "$2")"
          case "$2" in WATCH|AUTOSTART) apply_service_prefs ;; esac
          _notify_watch_note "$2"
-         case "$SET_NEEDS_RESTART" in *" $2 "*) svc_active && log_warn "VPN is running: takes effect after a restart (ocm restart).";; esac
-         [[ "$2" =~ ^SOCKS_(USER|PASS)$ ]] && svc_active && log_warn "VPN is running: takes effect after a restart (ocm restart)."
+         case "$SET_NEEDS_RESTART" in *" $2 "*) svc_busy && log_warn "VPN is running: takes effect after a restart (ocm restart).";; esac
+         [[ "$2" =~ ^SOCKS_(USER|PASS)$ ]] && svc_busy && log_warn "VPN is running: takes effect after a restart (ocm restart)."
          return 0 ;;
     *) log_err "Usage: ocm config list [-v] | get KEY | set KEY VALUE"; return 2 ;;
   esac

@@ -735,7 +735,7 @@ EOT
       3) _account_pick "要设为默认的序号（回车返回）: " || continue
          account_set_default "$ACC_PICK"; _pause "按任意键继续";;
       4) # 运行中删账户会改变序号：崩溃重启按序号重新载入时会连错账户
-         if svc_active || is_vpn_running; then log_err "VPN 正在运行，先停止再删除账户。"; _pause "按任意键继续"; continue; fi
+         if svc_busy || is_vpn_running; then log_err "VPN 正在运行，先停止再删除账户。"; _pause "按任意键继续"; continue; fi
          _account_pick "要删除的序号（回车返回）: " || continue
          if _account_rewrite "$ACC_PICK"; then log "已删除"; _account_after_delete "$ACC_PICK"
          else log_err "删除失败：无法写入临时文件。"; fi; _pause "按任意键继续";;
@@ -804,7 +804,7 @@ account_edit() {
   case "$nd$nu$np$nh$ng" in *"|"*) log_err "任何字段都不能包含 | 字符"; return 1 ;; esac
   _account_rewrite "$n" "$nd|$nu|$np|$nh|$ng${npr:+|$npr}" || { log_err "修改失败：无法写入临时文件。"; return 1; }
   log "已修改：$nd"
-  svc_active || is_vpn_running || return 0
+  svc_busy || is_vpn_running || return 0
   use=$(sed -n 's/^ACCOUNT_INDEX=//p' "$STATE_FILE" 2>/dev/null || true)
   if ! [[ "$use" =~ ^[0-9]+$ ]] || [ $((use + 1)) = "$n" ]; then echo "重启后生效（ocm restart）。"; fi
 }
@@ -812,7 +812,7 @@ account_set_default() {
   local old; settings_load; old=${CFG[ACCOUNT]}
   if [ "$old" != "$1" ]; then CFG[ACCOUNT]=$1; settings_save; _cfg_ev ACCOUNT "$old" "$1"; fi
   log "默认账户：$(account_field "$1" 1)"
-  [ "$old" != "$1" ] && { svc_active || is_vpn_running; } || return 0
+  [ "$old" != "$1" ] && { svc_busy || is_vpn_running; } || return 0
   echo "重启后生效（ocm restart）。"
 }
 # 删除第 $1 个账户后，让默认账户仍指向原来那一个；删的正是默认账户就改为第 1 个
@@ -2595,7 +2595,7 @@ failsafe_cancel() {
 cmd_start() { # $1=1 交互确认  $2=1 重启：确认和检查都通过后，才停掉正在运行的会话
   local interactive="${1:-0}" restart="${2:-0}" rc=0
   check_root
-  if [ "$restart" = 1 ]; then svc_active || is_vpn_running || restart=0
+  if [ "$restart" = 1 ]; then svc_busy || is_vpn_running || restart=0
   elif svc_active; then log_err "VPN 已在运行（阶段：$(get_phase)）。要换设置请用 ocm restart。"; return 3
   elif is_vpn_running; then log_err "检测到不受 systemd 托管的 openconnect（pid $(cat "$PID_FILE" 2>/dev/null)，可能是旧版启动的）。先 ocm stop 清理。"; return 3; fi
   settings_load; apply_overrides
@@ -3927,7 +3927,7 @@ settings_edit_item() {
 }
 _settings_restart_note() {
   [ "$2" = cfg ] || return 0
-  case "$SET_NEEDS_RESTART" in *" $1 "*) svc_active && log_warn "VPN 正在运行：这项要重启后才生效（菜单 2 或 ocm restart）。";; esac
+  case "$SET_NEEDS_RESTART" in *" $1 "*) svc_busy && log_warn "VPN 正在运行：这项要重启后才生效（菜单 2 或 ocm restart）。";; esac
   return 0
 }
 
@@ -4491,8 +4491,8 @@ cmd_config() {
          log "$2 = $( [ "$2" = SOCKS_PASS ] && echo '****' || cfg_label "$2")"
          case "$2" in WATCH|AUTOSTART) apply_service_prefs ;; esac
          _notify_watch_note "$2"
-         case "$SET_NEEDS_RESTART" in *" $2 "*) svc_active && log_warn "VPN 正在运行：重启后生效（ocm restart）。";; esac
-         [[ "$2" =~ ^SOCKS_(USER|PASS)$ ]] && svc_active && log_warn "VPN 正在运行：重启后生效（ocm restart）。"
+         case "$SET_NEEDS_RESTART" in *" $2 "*) svc_busy && log_warn "VPN 正在运行：重启后生效（ocm restart）。";; esac
+         [[ "$2" =~ ^SOCKS_(USER|PASS)$ ]] && svc_busy && log_warn "VPN 正在运行：重启后生效（ocm restart）。"
          return 0 ;;
     *) log_err "用法：ocm config list [-v] | get KEY | set KEY VALUE"; return 2 ;;
   esac
