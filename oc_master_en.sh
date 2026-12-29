@@ -37,6 +37,8 @@ CONF_DIR="/etc/oc-master"
 SETTINGS_FILE="${CONF_DIR}/settings.conf"
 PROXIES_FILE="${CONF_DIR}/proxies.conf"  # fallback proxy list (600, contains plaintext passwords; used when kill switch = proxy)
 RUN_DIR="/run/oc-master"
+# Used when the disk cannot be written (e.g. full): kept in memory, gone after a reboot
+HOSTNET_RUN="${RUN_DIR}/host-net.saved"
 RUN_PROFILE="${RUN_DIR}/run.conf"        # effective settings of the current start (600; no VPN password)
 WATCH_VER_FILE="${RUN_DIR}/watch.version" # version of the running watch service; no such file = an older version
 PHASE_FILE="${RUN_DIR}/phase"            # supervisor phase: starting/connecting/up/reconnecting/stopping/stopped/failed:<reason>
@@ -1664,42 +1666,45 @@ _fwd_teardown_iptables() {
 
 # Default mode: if openconnect is killed hard (e.g. out of memory) vpnc-script never runs its restore step, leaving the host without a default route and with the VPN's DNS.
 # So a copy is saved before each connection and restored afterwards. File format: one BOOT= line, some ROUTE= lines, a separator, then resolv.conf verbatim
-# If any step cannot be written (e.g. disk full) the whole copy is dropped: half a copy would break the restore. A host without resolv.conf is not a failure
+# If any step cannot be written (e.g. disk full) that copy is dropped and saved in memory instead: half a copy would break the restore. A host without resolv.conf is not a failure
 hostnet_save() {
-  [ ! -f "$HOSTNET_SAVED" ] || return 0
-  local r; r=$("$IP_CMD" -4 route show default 2>/dev/null | grep -vE ' dev (tun|ocmtun)' | sed -E 's/ (linkdown|dead)//g' || true)
+  if hostnet_file >/dev/null; then return 0; fi
+  local r f; r=$("$IP_CMD" -4 route show default 2>/dev/null | grep -vE ' dev (tun|ocmtun)' | sed -E 's/ (linkdown|dead)//g' || true)
   [ -n "$r" ] || return 0
-  if mkdir -p "$DEPS_STATE_DIR" 2>/dev/null && ( umask 077
-    { echo "BOOT=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" && sed 's/^/ROUTE=/' <<<"$r" && echo "--- resolv.conf" \
-      && { [ ! -e /etc/resolv.conf ] || cat /etc/resolv.conf; }; } > "$HOSTNET_SAVED.tmp" ) 2>/dev/null \
-    && mv -f "$HOSTNET_SAVED.tmp" "$HOSTNET_SAVED" 2>/dev/null; then return 0; fi
-  rm -f "$HOSTNET_SAVED.tmp"; ev "NET save-failed $HOSTNET_SAVED"
+  for f in "$HOSTNET_SAVED" "$HOSTNET_RUN"; do
+    if mkdir -p "${f%/*}" 2>/dev/null && ( umask 077
+      { echo "BOOT=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" && sed 's/^/ROUTE=/' <<<"$r" && echo "--- resolv.conf" \
+        && { [ ! -e /etc/resolv.conf ] || cat /etc/resolv.conf; }; } > "$f.tmp" ) 2>/dev/null \
+      && mv -f "$f.tmp" "$f" 2>/dev/null; then return 0; fi
+    rm -f "$f.tmp" 2>/dev/null || true; ev "NET save-failed $f"
+  done
   return 1
 }
+# Prints which copy exists. Returns 1 if there is none
+hostnet_file() { local f; for f in "$HOSTNET_SAVED" "$HOSTNET_RUN"; do if [ -f "$f" ]; then echo "$f"; return 0; fi; done; return 1; }
 # Safe to call repeatedly; does nothing if there is nothing to restore. Only fills in what is missing: the route only if there is no IPv4 default route at all (never after a reboot);
 # resolv.conf only if it is still the one written by the VPN. The content is overwritten in place, so a symlink stays a symlink
 hostnet_recover() {
-  [ -f "$HOSTNET_SAVED" ] || return 0
+  local s l ok=1; s=$(hostnet_file) || return 0
   if is_vpn_running; then return 0; fi
-  local l ok=1
-  if [ "$(sed -n '1s/^BOOT=//p' "$HOSTNET_SAVED")" = "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" ] && ! "$IP_CMD" -4 route show default 2>/dev/null | _gq .; then
+  if [ "$(sed -n '1s/^BOOT=//p' "$s")" = "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" ] && ! "$IP_CMD" -4 route show default 2>/dev/null | _gq .; then
     while IFS= read -r l; do
       # shellcheck disable=SC2086
       if "$IP_CMD" route add $l 2>/dev/null; then ev "NET restored default route: $l"; else ok=0; ev "NET restore-failed route: $l"; fi
-    done < <(sed -n '/^--- /q; s/^ROUTE=//p' "$HOSTNET_SAVED")
+    done < <(sed -n '/^--- /q; s/^ROUTE=//p' "$s")
   fi
   # If the copy has no DNS content (separator missing, or nothing after it) leave resolv.conf alone, so it is never emptied
-  if grep -q VPNC_GENERATED /etc/resolv.conf 2>/dev/null && sed '1,/^--- resolv.conf$/d' "$HOSTNET_SAVED" 2>/dev/null | _gq .; then
-    if sed '1,/^--- resolv.conf$/d' "$HOSTNET_SAVED" 2>/dev/null > /etc/resolv.conf; then ev "NET restored resolv.conf"; else ok=0; ev "NET restore-failed resolv.conf"; fi
+  if grep -q VPNC_GENERATED /etc/resolv.conf 2>/dev/null && sed '1,/^--- resolv.conf$/d' "$s" 2>/dev/null | _gq .; then
+    if sed '1,/^--- resolv.conf$/d' "$s" 2>/dev/null > /etc/resolv.conf; then ev "NET restored resolv.conf"; else ok=0; ev "NET restore-failed resolv.conf"; fi
   fi
-  [ $ok = 0 ] || rm -f "$HOSTNET_SAVED"
+  [ $ok = 0 ] || rm -f "$s"
   return 0
 }
 
 # Entry point for systemd's ExecStopPost. After a hard kill openconnect needs a moment to finish exiting (tearing down the interface), and restoring would be skipped, so wait for it, at most 10 seconds.
 # If it is still there after that, do not restore; the saved copy stays for next time
 _recover_net() {
-  [ -f "$HOSTNET_SAVED" ] || return 0
+  hostnet_file >/dev/null || return 0
   local end=$((SECONDS + 10))
   while is_vpn_running; do
     if [ $SECONDS -ge $end ]; then ev "NET recover-skipped openconnect still running after 10s"; return 0; fi
@@ -1713,7 +1718,7 @@ _teardown_session() {
   # Must not return early when the state file exists: a failed start has already written state and set up policy routes; returning early would skip
   # cleanup_ssh_protect_routes and rm - leaving ip rules and state behind (measured 4 leftover ip rule lines;
   # with the guard job installed it would also reconnect with the bad account every 5 minutes).
-  if ! is_vpn_running && ! [ -f "$GOST_PID_FILE" ] && ! [ -f "$SOCAT_PID_FILE" ] && ! [ -f "$STATE_FILE" ] && ! [ -f "$SYSCTL_STATE_FILE" ] && ! [ -f "$HOSTNET_SAVED" ]; then log_info "VPN is not running"; return; fi
+  if ! is_vpn_running && ! [ -f "$GOST_PID_FILE" ] && ! [ -f "$SOCAT_PID_FILE" ] && ! [ -f "$STATE_FILE" ] && ! [ -f "$SYSCTL_STATE_FILE" ] && ! hostnet_file >/dev/null; then log_info "VPN is not running"; return; fi
   log_info "Stopping VPN and cleaning up the environment...";
   # || true: this line is especially dangerous - the assignment is the last command of `[ -f ] && ...`, and a failure would terminate
   # the whole stop_vpn: processes not killed, temp files not removed, fallback job not cancelled (measured rc=1 and nothing cleaned).
@@ -2702,7 +2707,7 @@ cmd_stop() {
     systemctl stop "$SVC_MAIN" 2>/dev/null || true
   fi
   # Fallback: sessions started by old (unmanaged) versions or abnormal leftovers
-  if is_vpn_running || [ -f "$STATE_FILE" ] || [ -f "$GOST_PID_FILE" ] || [ -f "$SOCAT_PID_FILE" ] || [ -f "$HOSTNET_SAVED" ] || [ -e "/run/netns/$NETNS_NAME" ]; then
+  if is_vpn_running || [ -f "$STATE_FILE" ] || [ -f "$GOST_PID_FILE" ] || [ -f "$SOCAT_PID_FILE" ] || hostnet_file >/dev/null || [ -e "/run/netns/$NETNS_NAME" ]; then
     _teardown_session
   fi
   rm -f "$RESTART_REQ" "$EGRESS_BAD"

@@ -37,6 +37,8 @@ CONF_DIR="/etc/oc-master"
 SETTINGS_FILE="${CONF_DIR}/settings.conf"
 PROXIES_FILE="${CONF_DIR}/proxies.conf"  # 回落代理列表（600，含明文密码；断线保护 = proxy 时使用）
 RUN_DIR="/run/oc-master"
+# 硬盘写不进去（例如磁盘满）时改存这里：在内存里，机器重启就没了
+HOSTNET_RUN="${RUN_DIR}/host-net.saved"
 RUN_PROFILE="${RUN_DIR}/run.conf"        # 本次启动的生效设置（600；不含 VPN 密码）
 WATCH_VER_FILE="${RUN_DIR}/watch.version" # 正在运行的观察服务是哪个版本；没有这个文件 = 旧版
 PHASE_FILE="${RUN_DIR}/phase"            # supervisor 阶段：starting/connecting/up/reconnecting/stopping/stopped/failed:<原因>
@@ -1664,42 +1666,45 @@ _fwd_teardown_iptables() {
 
 # 整机模式：openconnect 被强杀（如内存不足）时来不及运行 vpnc-script 的还原步骤，整机会没有默认路由、DNS 还指向 VPN。
 # 所以每次连接前先存一份，退出后按存档恢复。文件格式：BOOT= 一行、ROUTE= 若干行、分隔行，之后是 resolv.conf 原文
-# 任何一步写不进去（例如磁盘满）就整份丢掉：半份存档会让恢复出错。本机原本没有 resolv.conf 不算失败
+# 任何一步写不进去（例如磁盘满）就整份丢掉，换到内存里再存一次：半份存档会让恢复出错。本机原本没有 resolv.conf 不算失败
 hostnet_save() {
-  [ ! -f "$HOSTNET_SAVED" ] || return 0
-  local r; r=$("$IP_CMD" -4 route show default 2>/dev/null | grep -vE ' dev (tun|ocmtun)' | sed -E 's/ (linkdown|dead)//g' || true)
+  if hostnet_file >/dev/null; then return 0; fi
+  local r f; r=$("$IP_CMD" -4 route show default 2>/dev/null | grep -vE ' dev (tun|ocmtun)' | sed -E 's/ (linkdown|dead)//g' || true)
   [ -n "$r" ] || return 0
-  if mkdir -p "$DEPS_STATE_DIR" 2>/dev/null && ( umask 077
-    { echo "BOOT=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" && sed 's/^/ROUTE=/' <<<"$r" && echo "--- resolv.conf" \
-      && { [ ! -e /etc/resolv.conf ] || cat /etc/resolv.conf; }; } > "$HOSTNET_SAVED.tmp" ) 2>/dev/null \
-    && mv -f "$HOSTNET_SAVED.tmp" "$HOSTNET_SAVED" 2>/dev/null; then return 0; fi
-  rm -f "$HOSTNET_SAVED.tmp"; ev "NET save-failed $HOSTNET_SAVED"
+  for f in "$HOSTNET_SAVED" "$HOSTNET_RUN"; do
+    if mkdir -p "${f%/*}" 2>/dev/null && ( umask 077
+      { echo "BOOT=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" && sed 's/^/ROUTE=/' <<<"$r" && echo "--- resolv.conf" \
+        && { [ ! -e /etc/resolv.conf ] || cat /etc/resolv.conf; }; } > "$f.tmp" ) 2>/dev/null \
+      && mv -f "$f.tmp" "$f" 2>/dev/null; then return 0; fi
+    rm -f "$f.tmp" 2>/dev/null || true; ev "NET save-failed $f"
+  done
   return 1
 }
+# 现有的存档是哪一份。没有就返回 1
+hostnet_file() { local f; for f in "$HOSTNET_SAVED" "$HOSTNET_RUN"; do if [ -f "$f" ]; then echo "$f"; return 0; fi; done; return 1; }
 # 可重复调用，没有需要恢复的就什么都不做。只补"现在缺的"：没有任何 IPv4 默认路由才补路由（重启过机器则不补）；
 # resolv.conf 仍是 VPN 写的那份才写回，用覆盖内容的方式，符号链接保持原样
 hostnet_recover() {
-  [ -f "$HOSTNET_SAVED" ] || return 0
+  local s l ok=1; s=$(hostnet_file) || return 0
   if is_vpn_running; then return 0; fi
-  local l ok=1
-  if [ "$(sed -n '1s/^BOOT=//p' "$HOSTNET_SAVED")" = "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" ] && ! "$IP_CMD" -4 route show default 2>/dev/null | _gq .; then
+  if [ "$(sed -n '1s/^BOOT=//p' "$s")" = "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" ] && ! "$IP_CMD" -4 route show default 2>/dev/null | _gq .; then
     while IFS= read -r l; do
       # shellcheck disable=SC2086
       if "$IP_CMD" route add $l 2>/dev/null; then ev "NET restored default route: $l"; else ok=0; ev "NET restore-failed route: $l"; fi
-    done < <(sed -n '/^--- /q; s/^ROUTE=//p' "$HOSTNET_SAVED")
+    done < <(sed -n '/^--- /q; s/^ROUTE=//p' "$s")
   fi
   # 存档里没有 DNS 内容（缺分隔行，或分隔行之后是空的）就不碰 resolv.conf，免得写成空文件
-  if grep -q VPNC_GENERATED /etc/resolv.conf 2>/dev/null && sed '1,/^--- resolv.conf$/d' "$HOSTNET_SAVED" 2>/dev/null | _gq .; then
-    if sed '1,/^--- resolv.conf$/d' "$HOSTNET_SAVED" 2>/dev/null > /etc/resolv.conf; then ev "NET restored resolv.conf"; else ok=0; ev "NET restore-failed resolv.conf"; fi
+  if grep -q VPNC_GENERATED /etc/resolv.conf 2>/dev/null && sed '1,/^--- resolv.conf$/d' "$s" 2>/dev/null | _gq .; then
+    if sed '1,/^--- resolv.conf$/d' "$s" 2>/dev/null > /etc/resolv.conf; then ev "NET restored resolv.conf"; else ok=0; ev "NET restore-failed resolv.conf"; fi
   fi
-  [ $ok = 0 ] || rm -f "$HOSTNET_SAVED"
+  [ $ok = 0 ] || rm -f "$s"
   return 0
 }
 
 # systemd 的 ExecStopPost 入口。openconnect 被强杀后还要一小会儿才真正退完（拆网卡），那时恢复会被跳过，所以先等它，最多 10 秒。
 # 到时还在就不恢复，存档留给下一次
 _recover_net() {
-  [ -f "$HOSTNET_SAVED" ] || return 0
+  hostnet_file >/dev/null || return 0
   local end=$((SECONDS + 10))
   while is_vpn_running; do
     if [ $SECONDS -ge $end ]; then ev "NET recover-skipped openconnect still running after 10s"; return 0; fi
@@ -1713,7 +1718,7 @@ _teardown_session() {
   # state 文件在时不能早退：失败的启动已写 state 并配好策略路由，早退会跳过
   # cleanup_ssh_protect_routes 和 rm —— 残留 ip rule 和 state（实测 iprule 4 行残留；
   # 装了守护任务还会每 5 分钟拿坏账户重连一次）。
-  if ! is_vpn_running && ! [ -f "$GOST_PID_FILE" ] && ! [ -f "$SOCAT_PID_FILE" ] && ! [ -f "$STATE_FILE" ] && ! [ -f "$SYSCTL_STATE_FILE" ] && ! [ -f "$HOSTNET_SAVED" ]; then log_info "VPN 未运行"; return; fi
+  if ! is_vpn_running && ! [ -f "$GOST_PID_FILE" ] && ! [ -f "$SOCAT_PID_FILE" ] && ! [ -f "$STATE_FILE" ] && ! [ -f "$SYSCTL_STATE_FILE" ] && ! hostnet_file >/dev/null; then log_info "VPN 未运行"; return; fi
   log_info "正在停止VPN并清理环境...";
   # || true：这一行尤其危险——赋值是 `[ -f ] && ...` 的最后一条命令，失败会直接终止
   # 整个 stop_vpn：进程没杀、临时文件没删、保底任务也没撤（实测 rc=1 且什么都没清）。
@@ -2702,7 +2707,7 @@ cmd_stop() {
     systemctl stop "$SVC_MAIN" 2>/dev/null || true
   fi
   # 兜底：旧版（非托管）启动的会话或异常残留
-  if is_vpn_running || [ -f "$STATE_FILE" ] || [ -f "$GOST_PID_FILE" ] || [ -f "$SOCAT_PID_FILE" ] || [ -f "$HOSTNET_SAVED" ] || [ -e "/run/netns/$NETNS_NAME" ]; then
+  if is_vpn_running || [ -f "$STATE_FILE" ] || [ -f "$GOST_PID_FILE" ] || [ -f "$SOCAT_PID_FILE" ] || hostnet_file >/dev/null || [ -e "/run/netns/$NETNS_NAME" ]; then
     _teardown_session
   fi
   rm -f "$RESTART_REQ" "$EGRESS_BAD"

@@ -2,7 +2,8 @@
 # B2：存档写不完整就不能留下；存档不完整时绝不能把 resolv.conf 清空
 . /tests/unit/_lib.sh
 . /tests/unit/_hostnet.sh
-save_to() { lib "HOSTNET_SAVED=$1/host-net.saved; hostnet_save"; }
+RUNS=/run/oc-master/host-net.saved
+save_to() { rm -f "$RUNS"; lib "HOSTNET_SAVED=$1/host-net.saved; ${2:-}hostnet_save"; }
 echo "$ROUTE0" > /tmp/route
 ORIG=$'nameserver 192.0.2.53\nsearch a.test'; printf '%s\n' "$ORIG" > /etc/resolv.conf
 
@@ -24,6 +25,13 @@ printf '%s\n' "$ORIG" > /etc/resolv.conf
 head -c 4096 /dev/zero > /small/fill; : > "$LOGD/events.log"; save_to /small
 check_eq "磁盘已满：不留下存档，也不留临时文件" "fill" "$(ls -A /small)"
 check_has "磁盘已满：记事件" "NET save-failed" "$(cat "$LOGD/events.log")"
+check_eq "磁盘已满：改存到内存里，内容完整" "ROUTE=$ROUTE0|$ORIG" "$(grep '^ROUTE=' "$RUNS")|$(sed '1,/^--- resolv.conf$/d' "$RUNS")"
+check_eq "内存里的存档：权限 600" 600 "$(stat -c %a "$RUNS")"
+broken_net; bash "$OCM" _recover_net
+check_eq "只有内存里的存档：路由恢复" "$ROUTE0" "$(route_now)"; check_eq "只有内存里的存档：DNS 恢复" "$ORIG" "$(dns_now)"
+check "恢复后内存里的存档已删除" [ ! -e "$RUNS" ]
+: > "$LOGD/events.log"; save_to /small 'HOSTNET_RUN=/small/run.saved; '; check_eq "两处都存不下：返回失败" 1 $?
+check_eq "两处都存不下：各记一次" 2 "$(grep -c 'NET save-failed' "$LOGD/events.log")"; check_eq "两处都存不下：不留文件" "fill" "$(ls -A /small)"
 rm -f /small/fill
 
 # 不完整的存档
