@@ -19,7 +19,7 @@ chmod +x /opt/fk/*
 run() { : > /tmp/req; PATH=/opt/fk:$PATH lib "settings_load; $1"; }
 S() { run 'gw_host() { :; }; FORCE_EGRESS=1; FALLBACK=1; HOST_EG=192.0.2.1; HOST_EG_AT=$(now_s); EXTRA_PROBE_URL=http://extra.example.com/; sample >/dev/null 2>&1; echo "$S_EGOK $EG_CODE $S_EG $S_XPROBE $FALLBACK"'; }
 P() { run 'start_probe; echo $?'; }
-D() { run 'read_state; DOC_RUN=1; DOC_INTRA=x; _doc_vpn' | head -n1; }
+D() { run 'read_state; DOC_RUN=1; _doc_vpn' | head -n1; }
 R() { run 'EG_KIND=public; EG_CODE=204; start_result' 2>&1; }
 hosted() { grep -c '^host ' /tmp/req; }
 

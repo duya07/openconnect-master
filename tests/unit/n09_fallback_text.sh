@@ -39,7 +39,7 @@ for w in ST MENU; do
   check "确认期 $w：不超过 44 列" [ "$(grep -F -A1 "$C1" <<<"${!w}" | width)" -le 44 ]
 done
 # 确认期的体检：VPN 本身测得通，说已恢复，不说能上网了事
-D=$(lib 'settings_load; read_state; DOC_RUN=1; DOC_INTRA=x; _tun_default() { return 0; }; vpn_probe() { EG_CODE=204; EG_MS=1; return 0; }; _doc_vpn; _doc_fb_note')
+D=$(lib 'settings_load; read_state; DOC_RUN=1; _tun_default() { return 0; }; vpn_probe() { EG_CODE=204; EG_MS=1; return 0; }; _doc_vpn; _doc_fb_note')
 check_has "确认期：体检说已恢复" "$DOK" "$D"; check_has "确认期：体检说现在走谁" "$DN" "$D"
 # 出不了公网、代理一个都连不上
 echo "1 x" > "$BAD"; scene up ""; check_has "代理全断：ocm status 说会继续试" "$NONE" "$ST"; check_has "代理全断：主菜单也说会继续试" "$NONE" "$MENU"; check "代理全断：主菜单这行不超过 44 列" [ "$(grep -F "$NONE" <<<"$MENU" | width)" -le 44 ]; check_lacks "代理全断：不说待命" "$STANDBY" "$ST"; check_has "代理全断：照旧说出不了公网" "$LOGGED" "$ST"
