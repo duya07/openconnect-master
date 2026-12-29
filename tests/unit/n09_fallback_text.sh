@@ -9,7 +9,7 @@ if is_zh; then
 else
   E1="No internet; on fallback proxy:"; E2="甲 (for 5m"; C1="VPN is back, checking stability;"; C2="still on fallback proxy: 甲"; USING="using [甲]"; LOGGED="Logged in, but"; NONE="none reachable, retrying"; STANDBY="standby"; WHY1="find out why: ocm doctor"; WHY2="find out why: menu 12"; DN="Now on fallback proxy: 甲"; DOK="VPN: recovered, switching back once"
 fi
-width() { python3 -c 'import sys,unicodedata as u; print(max([sum(2 if u.east_asian_width(c) in "WF" else 1 for c in l.rstrip()) for l in sys.stdin] or [0]))'; }
+width() { python3 -c 'import sys,unicodedata as u; print(max([sum(2 if u.east_asian_width(c) in "WF" else 1 for c in l.rstrip("\n")) for l in sys.stdin] or [0]))'; }
 scene() { # 阶段 原因 [confirm]
   echo "$1 $T" > /run/oc-master/phase; echo "DEGRADED $T x" > "$W/current"; echo "$T 1 $((T+900)) 0 0 no-egress(public:000)" > "$W/outage"
   rm -f "$FB"; [ -z "$2" ] || { printf '%s 192.0.2.9:1080 甲\n%s\n' "$T" "$2"; [ -z "${3:-}" ] || echo "$3"; } > "$FB"

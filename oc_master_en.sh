@@ -3190,8 +3190,8 @@ fb_line() {
   { read -r s _ n; read -r why; read -r ok; } 2>/dev/null < "$FB_STATE_FILE" || true
   [ "$why" = egress ] || return 1
   if [[ "$s" =~ ^[0-9]+$ ]]; then d=$(fmt_dur $(( $(now_s) - s ))); fi
-  if [ "$ok" = confirm ]; then FB_LINE_OK=1; FB_LINE="VPN is back, checking stability; ${1:-}still on fallback proxy: $n"
-  else FB_LINE="No internet; on fallback proxy: ${1:-}$n (for $d)"; fi
+  if [ "$ok" = confirm ]; then FB_LINE_OK=1; FB_LINE="VPN is back, checking stability;${1:-}still on fallback proxy: $n"
+  else FB_LINE="No internet; on fallback proxy:${1:-}$n (for $d)"; fi
 }
 
 # ---------------- Main loop ----------------
