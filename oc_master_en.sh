@@ -4184,7 +4184,7 @@ _doc_vpn() {
     return 0
   fi
   if [ "$kind" = extra ]; then _doc E "VPN: connected, but the extra URL fails" "check that the site itself works; to\vchange it: Settings → [Extra probe URL]"; return 0; fi
-  if [ "$ST_MODE" = ocproxy ]; then _doc E "VPN: connected, but no internet" "$DOC_INTRA"; return 0; fi
+  if [ "$ST_MODE" = ocproxy ]; then _doc E "VPN: connected, but no internet"; return 0; fi
   # Inside the tunnel, try a lookup and a direct connection separately to tell where it is stuck. dns only: the nss resolve module would bypass the namespace and ask the host
   [ "$ST_MODE" != netns ] || in=("$IP_CMD" netns exec "$NETNS_NAME")
   timeout 5 "${in[@]}" getent -s hosts:dns ahostsv4 www.gstatic.com >/dev/null 2>&1 & p1=$!
@@ -4193,7 +4193,7 @@ _doc_vpn() {
   if wait $p2; then tcp=1; fi
   case "$dns$tcp" in
     01) _doc E "The VPN has internet, but DNS lookups\vfail." "maybe the DNS servers from the VPN;\vtry ocm restart first" ;;
-    10|00) _doc E "The VPN provides no internet access." "$DOC_INTRA" ;;
+    10|00) _doc E "The VPN provides no internet access." ;;
     *) if [ "$EG_CODE" = 000 ]; then _doc E "The VPN itself has internet, but access\vthrough the proxy fails." "try ocm restart"
        else _doc E "The VPN reaches the internet, but the\vtest page returned $EG_CODE: maybe a web\vlogin is required first."; fi ;;
   esac
@@ -4350,7 +4350,6 @@ cmd_doctor() (
   [ "$EUID" -eq 0 ] || { echo "The checkup needs root: sudo ocm doctor" >&2; exit 1; }
   local f1 f2 f3
   DOC_E=0; DOC_W=0; DOC_RUN=0
-  DOC_INTRA="Internal network only?\vSet [Egress check] to\v[Extra probe URL only] with an internal\vsite, or to [Do not check]."
   DOC_GOST="remove the old gost, the next start\vinstalls v3: $(command -v gost)"
   settings_load; read_state
   if svc_active; then DOC_RUN=1; fi

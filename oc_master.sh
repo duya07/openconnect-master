@@ -4184,7 +4184,7 @@ _doc_vpn() {
     return 0
   fi
   if [ "$kind" = extra ]; then _doc E "VPN：已连接，但附加探测地址访问不了" "先确认它本身能打开；要换地址：\v设置 →「额外探测 URL」"; return 0; fi
-  if [ "$ST_MODE" = ocproxy ]; then _doc E "VPN：已连接，但访问不了公网" "$DOC_INTRA"; return 0; fi
+  if [ "$ST_MODE" = ocproxy ]; then _doc E "VPN：已连接，但访问不了公网"; return 0; fi
   # 在隧道里分别试解析域名和直连，说清卡在哪。只用 dns 解析：nss 的 resolve 模块会绕过命名空间去问宿主
   [ "$ST_MODE" != netns ] || in=("$IP_CMD" netns exec "$NETNS_NAME")
   timeout 5 "${in[@]}" getent -s hosts:dns ahostsv4 www.gstatic.com >/dev/null 2>&1 & p1=$!
@@ -4193,7 +4193,7 @@ _doc_vpn() {
   if wait $p2; then tcp=1; fi
   case "$dns$tcp" in
     01) _doc E "VPN 能上网，但域名解析失败。" "可能是 VPN 下发的 DNS 有问题；\v先重启试试：ocm restart" ;;
-    10|00) _doc E "VPN 没有给公网出口。" "$DOC_INTRA" ;;
+    10|00) _doc E "VPN 没有给公网出口。" ;;
     *) if [ "$EG_CODE" = 000 ]; then _doc E "VPN 本身能上网，但经代理访问失败。" "重启试试：ocm restart"
        else _doc E "VPN 能连公网，但测试网页返回 $EG_CODE：\v可能要先在网页上登录认证。"; fi ;;
   esac
@@ -4350,7 +4350,6 @@ cmd_doctor() (
   [ "$EUID" -eq 0 ] || { echo "体检需要 root：sudo ocm doctor" >&2; exit 1; }
   local f1 f2 f3
   DOC_E=0; DOC_W=0; DOC_RUN=0
-  DOC_INTRA="只用内网的话，把「出口检查」设为\v「只看附加探测地址」，\v地址填一个内网网站；或设为「不检查」。"
   DOC_GOST="删掉旧的 gost，下次启动会装 v3：\v$(command -v gost)"
   settings_load; read_state
   if svc_active; then DOC_RUN=1; fi

@@ -27,10 +27,9 @@ doc; check_eq "运行中、全部正常" "$OK0" "$(last)"; check_has "能上公�
 check_has "回落代理：测到能连上" "✅ 回落代理：1 个里有 1 个能连上" "$OUT"
 check_eq "运行中：只读" "比完" "$(cl "$RO")"
 
-HINT="只用内网的话，把「出口检查」设为「只看附加探测地址」，地址填一个内网网站；或设为「不检查」。"
 bad() { check_has "$1" "❌ $2" "$J"; check_eq "$1：退出码 1，只有这一个问题" "1 1 个问题，0 个提醒。" "$(last)"; }
-rules "$PUB; $DIR"; doc; bad "能解析、连不上公网" "VPN 没有给公网出口。"; check_has "能解析、连不上：怎么办" "→ $HINT" "$J"
-rules "$PUB; $DIR; $DNS"; doc; bad "解析和直连都不通" "VPN 没有给公网出口。"; check_has "都不通：怎么办" "→ $HINT" "$J"
+rules "$PUB; $DIR"; doc; bad "能解析、连不上公网" "VPN 没有给公网出口。"; check_lacks "能解析、连不上：不多说" "只用内网" "$J"
+rules "$PUB; $DIR; $DNS"; doc; bad "解析和直连都不通" "VPN 没有给公网出口。"; check_lacks "都不通：不多说" "只用内网" "$J"
 rules "$DNS"; doc; bad "能直连、不能解析" "VPN 能上网，但域名解析失败。"
 # 刚拦过 DNS：代理里同名的查询可能还卡着，等两个测试地址都恢复再造下一个场景
 both() { cl 'for h in www.gstatic.com cp.cloudflare.com; do [ "$(curl -s -o /dev/null -w "%{http_code}" --max-time 8 -x socks5h://bob:pw-SOCKS@127.0.0.1:8585 http://$h/generate_204)" = 204 ] || exit 1; done'; }
