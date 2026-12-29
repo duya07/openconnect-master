@@ -60,6 +60,7 @@ SVC_MAIN="ocm.service"
 SVC_WATCH="ocm-watch.service"
 UNIT_DIR="/etc/systemd/system"
 START_TIMEOUT=90                         # max time (seconds) ocm start waits for the tunnel to come up
+NOTIFY_AFTER_MIN=180                     # minimum for NOTIFY_AFTER (seconds): starting and planned restarts can take over a minute, anything shorter would cause false alarms
 SESSION_RESTART_MIN=600                  # shortest session length (seconds) for planned restarts, so a tiny value cannot cause repeated logins
 STABLE_SECS=300                          # once a tunnel has been up this long (seconds), reconnect backoff starts over
 OC_TUN_DEFAULT="ocmtun0"                 # tunnel interface name in Default global mode (in netns mode it lives in the namespace and is still tun0)
@@ -101,6 +102,8 @@ ev() {
   return 0
 }
 now_s() { printf '%(%s)T' -1; }
+# Seconds since boot: not affected by clock adjustments
+up_s() { local u; read -r u _ < /proc/uptime; echo "${u%%.*}"; }
 fmt_dur() { # seconds -> 1d02h03m / 1h02m03s / 2m03s / 5s
   local s=${1:-0} d h m; [[ "$s" =~ ^[0-9]+$ ]] || { echo "$s"; return; }
   d=$((s/86400)); h=$((s%86400/3600)); m=$((s%3600/60)); s=$((s%60))
@@ -859,6 +862,8 @@ SET_REGISTRY=(
   "SAMPLE_INTERVAL|int|30|15:15 s,30:30 s,60:60 s|Sample interval (s)|Logging"
   "LOG_MAX_MB|int|300|100:100 MB,300:300 MB,1000:1 GB|Total log size limit (MB)|Logging"
   "EXTRA_PROBE_URL|text|||Extra probe URL|Logging"
+  "NOTIFY_CMD|text|||Notify command (empty = off)|Notifications"
+  "NOTIFY_AFTER|text|10m|10m:10 minutes,30m:30 minutes,1h:1 hour|Notify after an outage of|Notifications"
 )
 # Storage keys (SOCKS_AUTH combines two items; actually stored as SOCKS_USER / SOCKS_PASS)
 declare -A CFG=() SET_TYPE=() SET_DEF=() SET_CHOICES=() SET_TITLE=() SET_GROUP=()
@@ -948,6 +953,9 @@ and performs the soft reconnect when [process alive but not working]. Logs are i
     SAMPLE_INTERVAL) echo "Diagnostic sample interval. After a state change it automatically tightens to 5 seconds for 3 minutes; otherwise this value is used.";;
     LOG_MAX_MB) echo "Total size limit of the diagnostic log directory; when exceeded, the oldest rotated files are deleted first. Sampling pauses when free disk space drops below 400MB.";;
     EXTRA_PROBE_URL) echo "A URL accessed through the proxy in addition to the public probe (e.g. a library database portal), to confirm campus resources are reachable. Leave empty to skip.";;
+    NOTIFY_CMD) echo "Command to run when the VPN fails, recovers, or stops reconnecting. The text is in the environment variable OCM_MESSAGE, the title in OCM_TITLE.
+Keep tokens in a file with mode 600, see the README for examples. Then try it with ocm notify test.";;
+    NOTIFY_AFTER) echo "How long the VPN must be down before you are notified. Short drops that recover on their own are not reported.";;
   esac
 }
 
@@ -1046,10 +1054,11 @@ settings_validate() {
       case "$v" in *@*|*:*|*/*|*\"*|*\'*|*\\*|*[[:space:]]*) log_err "Username must not contain @ : / quotes backslash whitespace"; return 1;; esac; return 0;;
     SOCKS_PASS) [ -z "$v" ] && return 0
       case "$v" in */*|*\"*|*\'*|*\\*|*[[:space:]]*) log_err "Password must not contain / quotes backslash whitespace"; return 1;; esac; return 0;;
-    OC_EXTRA|EXTRA_PROBE_URL) case "$v" in *$'\n'*) log_err "Must not contain newlines"; return 1;; esac; return 0;;
+    OC_EXTRA|EXTRA_PROBE_URL|NOTIFY_CMD) case "$v" in *$'\n'*) log_err "Must not contain newlines"; return 1;; esac; return 0;;
     FALLBACK_PROXY) [ -z "$v" ] || [ "$v" = auto ] || proxy_find "$v" >/dev/null || { log_err "Fallback proxy choice must be auto or the display name of a proxy in the list (ocm proxy list)"; return 1; }; return 0;;
     SESSION_RESTART) local _s; _s=$(_dur_to_s "$v") || { log_err "Planned restart format: 110m / 110min / 1h50m / 2h / bare number (minutes) / off"; return 1; }
       [ "$_s" = 0 ] || [ "$_s" -ge "$SESSION_RESTART_MIN" ] || { log_err "Planned restart must be at least $((SESSION_RESTART_MIN / 60)) minutes (or off)"; return 1; }; return 0;;
+    NOTIFY_AFTER) local _n; _n=$(_dur_to_s "$v") && [ "$_n" -ge "$NOTIFY_AFTER_MIN" ] || { log_err "Notify delay format: 10m / 1h30m / bare number (minutes), at least 3 minutes"; return 1; }; return 0;;
   esac
   case "${SET_TYPE[$k]:-}" in
     choice) IFS=',' read -r -a _cs <<<"${SET_CHOICES[$k]}"
@@ -1069,6 +1078,8 @@ cfg_label() {
     ACCOUNT) echo "${v}) $(account_field "$v" 1 2>/dev/null || echo '?')"; return;;
     OC_EXTRA) printf '%s\n' "${v:-(empty)}" | _redact_args oc; return;;
     EXTRA_PROBE_URL) printf '%s\n' "${v:-(empty)}" | _redact_url; return;;
+    NOTIFY_CMD) if [ -n "$v" ]; then echo "set"; else echo "(empty)"; fi; return;;
+    NOTIFY_AFTER) if [[ "$v" =~ ^[0-9]+$ ]]; then echo "$v minutes"; return; fi;;
     EGRESS_CHECK) if [ "$v" = extra ] && [ -z "${CFG[EXTRA_PROBE_URL]:-}" ]; then echo "Extra probe URL only ([Extra probe URL] is empty, so nothing is checked)"; return; fi;;
     FALLBACK_PROXY) if [ -z "$v" ] || [ "$v" = auto ]; then echo "Auto (first reachable one in list order)"; else echo "Fixed: $v"; fi; return;;
     SESSION_RESTART) local _s; _s=$(_dur_to_s "$v" 2>/dev/null) || _s=""
@@ -3070,6 +3081,8 @@ sample() {
 }
 
 # ---------------- Incident snapshot ----------------
+# Drop the notify command and its children: their arguments may hold a token. Each line starts with a PID
+_drop_notify() { local l p; while IFS= read -r l; do read -r p _ <<<"$l"; tr '\0' '\n' 2>/dev/null < "/proc/$p/environ" | _gq '^OCM_EVENT=' || printf '%s\n' "$l"; done; }
 LAST_SNAP=0
 snapshot() { # tag
   local tag="${1:-manual}" f
@@ -3083,7 +3096,7 @@ snapshot() { # tag
     sec "openconnect output (last 150 lines)"; tail -n 150 "$OCLOG" 2>/dev/null
     sec "supervisor phase / service status"; cat "$PHASE_FILE" 2>/dev/null; systemctl --no-pager --lines=0 status "$SVC_MAIN" 2>/dev/null | head -n 6
     sec "ocm state file (redacted)"; sed -E 's/^(SOCKS_PASS)=.*/\1=<redacted>/' "$STATE_FILE" 2>/dev/null || echo "(does not exist)"
-    sec "Related processes"; ps -eo pid,ppid,etimes,stat,rss,args 2>/dev/null | grep -E 'openconnect|gost|socat|ocproxy|oc_master|ocm' | grep -v grep
+    sec "Related processes"; ps -eo pid,ppid,etimes,stat,rss,args 2>/dev/null | grep -E 'openconnect|gost|socat|ocproxy|oc_master|ocm' | grep -v grep | _drop_notify
     sec "at queue (ocm fallback stop job)"; atq 2>/dev/null
     sec "netns: link/addr/route"
     timeout 4 ip -n "$NETNS_NAME" -s link 2>/dev/null; timeout 4 ip -n "$NETNS_NAME" addr 2>/dev/null; timeout 4 ip -n "$NETNS_NAME" route 2>/dev/null
@@ -3193,6 +3206,45 @@ fb_line() {
   if [[ "$s" =~ ^[0-9]+$ ]]; then d=$(fmt_dur $(( $(now_s) - s ))); fi
   if [ "$ok" = confirm ]; then FB_LINE_OK=1; FB_LINE="VPN is back, checking stability;${1:-}still on fallback proxy: $n"
   else FB_LINE="No internet; on fallback proxy:${1:-}$n (for $d)"; fi
+}
+
+# ---------------- Notifications ----------------
+# Run the notify command once and wait for it. $1=event $2=message. Returns its exit code; it is aborted after 20 seconds, then returns 124 with NT_TIMEOUT=1.
+# Both the watcher and ocm notify test use this, with exactly the same environment: cleared except for a few fixed values. Otherwise a command could work in the terminal but not in the background.
+# The command is passed in an environment variable, never in process arguments; its children do not see that variable
+NT_TIMEOUT=0
+notify_exec() {
+  local _NT_P _NT_R=0 _NT_T; _NT_T=$(up_s); NT_TIMEOUT=0
+  ( cd / || exit 1; umask 022
+    _NT_C=${CFG[NOTIFY_CMD]} _NT_H=$(hostname 2>/dev/null)
+    # A local variable hides an exported one of the same name, which only shows after the local is unset: so do several passes
+    for _NT_I in 1 2 3 4 5; do for _NT_V in $(compgen -e); do case "$_NT_V" in _NT_*) ;; *) unset "$_NT_V" 2>/dev/null || true ;; esac; done; done
+    for _NT_V in $(compgen -A function); do unset -f "$_NT_V" 2>/dev/null || true; done
+    export -n SHELLOPTS BASHOPTS
+    export HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8
+    export OCM_EVENT="$1" OCM_TITLE="ocm notification" OCM_MESSAGE="$2" OCM_HOST="$_NT_H" OCM_NOTIFY_RUN="$_NT_C"
+    # shellcheck disable=SC2016
+    exec timeout -k 5 20 bash -c 'c=$OCM_NOTIFY_RUN; unset OCM_NOTIFY_RUN; eval "$c"' ) </dev/null >/dev/null 2>&1 &
+  _NT_P=$!; wait "$_NT_P" 2>/dev/null || _NT_R=$?
+  # Children that ignore TERM outlive timeout: kill the whole group once more
+  if { [ $_NT_R = 124 ] || [ $_NT_R = 137 ]; } && [ $(( $(up_s) - _NT_T )) -ge 19 ]; then NT_TIMEOUT=1; _NT_R=124; kill -KILL -- "-$_NT_P" 2>/dev/null || true; fi
+  return $_NT_R
+}
+_notify_watch_note() {
+  case "$1" in NOTIFY_CMD|WATCH) ;; *) return 0 ;; esac
+  [ -z "${CFG[NOTIFY_CMD]}" ] || [ "${CFG[WATCH]}" = on ] || log_warn "The diagnostic log is off, no notifications will be sent."
+}
+cmd_notify() {
+  [ $# = 1 ] && [ "$1" = test ] || { log_err "Usage: ocm notify test"; return 2; }
+  check_root; settings_load
+  local rc=0
+  [ -n "${CFG[NOTIFY_CMD]}" ] || { log_err "No notify command is set."; return 1; }
+  notify_exec test "ocm: this is a test notification" || rc=$?
+  ev "NOTIFY event=test rc=$rc"
+  if [ $rc = 0 ]; then log "The notify command succeeded. If nothing arrived, check the address and token in it."; return 0; fi
+  if [ $NT_TIMEOUT = 1 ]; then log_err "The notify command did not finish within 20 seconds and was aborted."
+  else log_err "The notify command failed (exit code $rc). Run it in a terminal to see the error."; fi
+  return 1
 }
 
 # ---------------- Main loop ----------------
@@ -3717,6 +3769,7 @@ settings_edit_item() {
   else
     settings_save; unset "OVR[$k]"; _cfg_ev "$k" "$old" "$v"; log "Saved: $(cfg_label "$k")"
     case "$k" in WATCH|AUTOSTART) apply_service_prefs ;; esac
+    _notify_watch_note "$k"
   fi
   _settings_restart_note "$k" "$target"
   _pause
@@ -4198,6 +4251,7 @@ Usage: ocm [command] [options]
   log mark <text>          put a mark into the event log
   doctor                   checkup: configuration, network and VPN; what is wrong and what to do (changes nothing)
   heal on|off|status       auto reconnect switch
+  notify test              send a test notification to check the notify command
   config list [-v]         list all settings (-v adds descriptions)
   config get KEY           read one setting
   config set KEY VALUE     change one setting (for proxy auth use SOCKS_USER / SOCKS_PASS)
@@ -4272,7 +4326,7 @@ cmd_config() {
     list)
       for k in "${SET_KEYS[@]}"; do
         [ "$k" = SOCKS_AUTH ] && { printf '%-18s = %s\n' "SOCKS_USER" "${CFG[SOCKS_USER]}"; printf '%-18s = %s\n' "SOCKS_PASS" "$( [ -n "${CFG[SOCKS_PASS]}" ] && echo '****')"; continue; }
-        printf '%-18s = %-24s # %s: %s\n' "$k" "$(case "$k" in OC_EXTRA) printf '%s' "${CFG[$k]}" | _redact_args oc ;; EXTRA_PROBE_URL) printf '%s' "${CFG[$k]}" | _redact_url ;; *) printf '%s' "${CFG[$k]}" ;; esac)" "${SET_TITLE[$k]}" "$(cfg_label "$k")"
+        printf '%-18s = %-24s # %s: %s\n' "$k" "$(case "$k" in OC_EXTRA) printf '%s' "${CFG[$k]}" | _redact_args oc ;; EXTRA_PROBE_URL) printf '%s' "${CFG[$k]}" | _redact_url ;; NOTIFY_CMD) cfg_label NOTIFY_CMD ;; *) printf '%s' "${CFG[$k]}" ;; esac)" "${SET_TITLE[$k]}" "$(cfg_label "$k")"
         [ "${2:-}" = -v ] && _set_help "$k" | sed 's/^/      /'
       done; return 0 ;;
     get) [ -n "${2:-}" ] && _is_cfg_key "$2" || { log_err "Unknown setting: ${2:-}"; return 2; }; printf '%s\n' "${CFG[$2]}" ;;
@@ -4285,6 +4339,7 @@ cmd_config() {
          _cfg_ev "$2" "$old" "$v"
          log "$2 = $( [ "$2" = SOCKS_PASS ] && echo '****' || cfg_label "$2")"
          case "$2" in WATCH|AUTOSTART) apply_service_prefs ;; esac
+         _notify_watch_note "$2"
          case "$SET_NEEDS_RESTART" in *" $2 "*) svc_active && log_warn "VPN is running: takes effect after a restart (ocm restart).";; esac
          [[ "$2" =~ ^SOCKS_(USER|PASS)$ ]] && svc_active && log_warn "VPN is running: takes effect after a restart (ocm restart)."
          return 0 ;;
@@ -4305,6 +4360,7 @@ main_entry() {
     log|logs)      shift; cmd_log "$@" ;;
     doctor)        [ $# = 1 ] || { log_err "Usage: ocm doctor"; exit 2; }; cmd_doctor ;;
     heal)          shift; cmd_heal "$@" ;;
+    notify)        shift; cmd_notify "$@" ;;
     config)        shift; cmd_config "$@" ;;
     accounts)      check_root; accounts_list ;;
     proxy|proxies) shift; cmd_proxy "$@" ;;

@@ -60,6 +60,7 @@ SVC_MAIN="ocm.service"
 SVC_WATCH="ocm-watch.service"
 UNIT_DIR="/etc/systemd/system"
 START_TIMEOUT=90                         # ocm start 等待隧道就绪的最长时间（秒）
+NOTIFY_AFTER_MIN=180                     # 「故障多久后通知」的下限（秒）：启动和定时重连都可能要一分多钟，太短会误报
 SESSION_RESTART_MIN=600                  # 定时重连的最短会话时长（秒），防止误填过小反复登录
 STABLE_SECS=300                          # 隧道就绪后稳定这么久（秒），重连退避才从头开始
 OC_TUN_DEFAULT="ocmtun0"                 # 默认全局模式的隧道网卡名（netns 模式在命名空间里，仍是 tun0）
@@ -101,6 +102,8 @@ ev() {
   return 0
 }
 now_s() { printf '%(%s)T' -1; }
+# 开机以来的秒数：不受对时影响
+up_s() { local u; read -r u _ < /proc/uptime; echo "${u%%.*}"; }
 fmt_dur() { # 秒 → 1d02h03m / 1h02m03s / 2m03s / 5s
   local s=${1:-0} d h m; [[ "$s" =~ ^[0-9]+$ ]] || { echo "$s"; return; }
   d=$((s/86400)); h=$((s%86400/3600)); m=$((s%3600/60)); s=$((s%60))
@@ -859,6 +862,8 @@ SET_REGISTRY=(
   "SAMPLE_INTERVAL|int|30|15:15 秒,30:30 秒,60:60 秒|采样间隔（秒）|日志"
   "LOG_MAX_MB|int|300|100:100 MB,300:300 MB,1000:1 GB|日志总量上限（MB）|日志"
   "EXTRA_PROBE_URL|text|||额外探测 URL|日志"
+  "NOTIFY_CMD|text|||通知命令（空=不通知）|通知"
+  "NOTIFY_AFTER|text|10m|10m:10 分钟,30m:30 分钟,1h:1 小时|故障多久后通知|通知"
 )
 # 存储键（SOCKS_AUTH 是两项的组合，实际存 SOCKS_USER / SOCKS_PASS）
 declare -A CFG=() SET_TYPE=() SET_DEF=() SET_CHOICES=() SET_TITLE=() SET_GROUP=()
@@ -948,6 +953,9 @@ IPv6 且你要经代理走 IPv6 时才需要；全局开启可能让宿主不再
     SAMPLE_INTERVAL) echo "诊断采样间隔。状态变化后会自动加密到 5 秒持续 3 分钟，平时用这个值。";;
     LOG_MAX_MB) echo "诊断日志目录总量上限，超出时从最旧的轮转文件开始删。磁盘剩余低于 400MB 时暂停写采样。";;
     EXTRA_PROBE_URL) echo "除公网探测外，额外经代理访问的 URL（例如图书馆数据库入口），用来确认校内资源可达。留空不测。";;
+    NOTIFY_CMD) echo "VPN 出故障、恢复、或停止重连时执行的命令。内容在环境变量 OCM_MESSAGE 里，标题在 OCM_TITLE。
+令牌请放进 600 权限的文件，写法见 README。填好后用 ocm notify test 试一下。";;
+    NOTIFY_AFTER) echo "VPN 不通满多久才通知。短暂掉线后自己恢复的不会通知。";;
   esac
 }
 
@@ -1046,10 +1054,11 @@ settings_validate() {
       case "$v" in *@*|*:*|*/*|*\"*|*\'*|*\\*|*[[:space:]]*) log_err "用户名不能含 @ : / 引号 反斜杠 空白"; return 1;; esac; return 0;;
     SOCKS_PASS) [ -z "$v" ] && return 0
       case "$v" in */*|*\"*|*\'*|*\\*|*[[:space:]]*) log_err "密码不能含 / 引号 反斜杠 空白"; return 1;; esac; return 0;;
-    OC_EXTRA|EXTRA_PROBE_URL) case "$v" in *$'\n'*) log_err "不能含换行"; return 1;; esac; return 0;;
+    OC_EXTRA|EXTRA_PROBE_URL|NOTIFY_CMD) case "$v" in *$'\n'*) log_err "不能含换行"; return 1;; esac; return 0;;
     FALLBACK_PROXY) [ -z "$v" ] || [ "$v" = auto ] || proxy_find "$v" >/dev/null || { log_err "回落代理选择应为 auto 或列表里某个代理的显示名（ocm proxy list）"; return 1; }; return 0;;
     SESSION_RESTART) local _s; _s=$(_dur_to_s "$v") || { log_err "定时重连格式：110m / 110min / 1h50m / 2h / 纯数字（分钟）/ off"; return 1; }
       [ "$_s" = 0 ] || [ "$_s" -ge "$SESSION_RESTART_MIN" ] || { log_err "定时重连最短 $((SESSION_RESTART_MIN / 60)) 分钟（或 off 关闭）"; return 1; }; return 0;;
+    NOTIFY_AFTER) local _n; _n=$(_dur_to_s "$v") && [ "$_n" -ge "$NOTIFY_AFTER_MIN" ] || { log_err "通知时长格式：10m / 1h30m / 纯数字（分钟），最短 3 分钟"; return 1; }; return 0;;
   esac
   case "${SET_TYPE[$k]:-}" in
     choice) IFS=',' read -r -a _cs <<<"${SET_CHOICES[$k]}"
@@ -1069,6 +1078,8 @@ cfg_label() {
     ACCOUNT) echo "${v}) $(account_field "$v" 1 2>/dev/null || echo '?')"; return;;
     OC_EXTRA) printf '%s\n' "${v:-（空）}" | _redact_args oc; return;;
     EXTRA_PROBE_URL) printf '%s\n' "${v:-（空）}" | _redact_url; return;;
+    NOTIFY_CMD) if [ -n "$v" ]; then echo "已设置"; else echo "（空）"; fi; return;;
+    NOTIFY_AFTER) if [[ "$v" =~ ^[0-9]+$ ]]; then echo "$v 分钟"; return; fi;;
     EGRESS_CHECK) if [ "$v" = extra ] && [ -z "${CFG[EXTRA_PROBE_URL]:-}" ]; then echo "只看附加探测地址（还没填「额外探测 URL」，等于不检查）"; return; fi;;
     FALLBACK_PROXY) if [ -z "$v" ] || [ "$v" = auto ]; then echo "自动（按顺序选第一个能连上的）"; else echo "固定：$v"; fi; return;;
     SESSION_RESTART) local _s; _s=$(_dur_to_s "$v" 2>/dev/null) || _s=""
@@ -3070,6 +3081,8 @@ sample() {
 }
 
 # ---------------- 现场快照 ----------------
+# 去掉通知命令和它的子进程：它们的参数里可能有用户写的令牌。每行以 PID 开头
+_drop_notify() { local l p; while IFS= read -r l; do read -r p _ <<<"$l"; tr '\0' '\n' 2>/dev/null < "/proc/$p/environ" | _gq '^OCM_EVENT=' || printf '%s\n' "$l"; done; }
 LAST_SNAP=0
 snapshot() { # 标签
   local tag="${1:-manual}" f
@@ -3083,7 +3096,7 @@ snapshot() { # 标签
     sec "openconnect 输出（最近 150 行）"; tail -n 150 "$OCLOG" 2>/dev/null
     sec "supervisor 阶段 / 服务状态"; cat "$PHASE_FILE" 2>/dev/null; systemctl --no-pager --lines=0 status "$SVC_MAIN" 2>/dev/null | head -n 6
     sec "ocm state 文件（已脱敏）"; sed -E 's/^(SOCKS_PASS)=.*/\1=<redacted>/' "$STATE_FILE" 2>/dev/null || echo "(不存在)"
-    sec "相关进程"; ps -eo pid,ppid,etimes,stat,rss,args 2>/dev/null | grep -E 'openconnect|gost|socat|ocproxy|oc_master|ocm' | grep -v grep
+    sec "相关进程"; ps -eo pid,ppid,etimes,stat,rss,args 2>/dev/null | grep -E 'openconnect|gost|socat|ocproxy|oc_master|ocm' | grep -v grep | _drop_notify
     sec "at 队列（ocm 的保底 stop 任务）"; atq 2>/dev/null
     sec "netns: link/addr/route"
     timeout 4 ip -n "$NETNS_NAME" -s link 2>/dev/null; timeout 4 ip -n "$NETNS_NAME" addr 2>/dev/null; timeout 4 ip -n "$NETNS_NAME" route 2>/dev/null
@@ -3193,6 +3206,45 @@ fb_line() {
   if [[ "$s" =~ ^[0-9]+$ ]]; then d=$(fmt_dur $(( $(now_s) - s ))); fi
   if [ "$ok" = confirm ]; then FB_LINE_OK=1; FB_LINE="VPN 已恢复，确认稳定后切回；${1:-}现在仍走回落代理：$n"
   else FB_LINE="出不了公网，正在走回落代理：${1:-}$n（已持续 $d）"; fi
+}
+
+# ---------------- 通知 ----------------
+# 执行一次通知命令并等它结束。$1=事件 $2=内容。返回命令的退出码；超过 20 秒中止，返回 124 且 NT_TIMEOUT=1。
+# 观察服务和 ocm notify test 都走这里，环境完全一样：清空后只留固定的几项，否则会出现终端里能发、后台发不出去。
+# 命令经环境变量传入，不出现在进程参数里；它的子进程看不到这个变量
+NT_TIMEOUT=0
+notify_exec() {
+  local _NT_P _NT_R=0 _NT_T; _NT_T=$(up_s); NT_TIMEOUT=0
+  ( cd / || exit 1; umask 022
+    _NT_C=${CFG[NOTIFY_CMD]} _NT_H=$(hostname 2>/dev/null)
+    # 局部变量会挡住外面导出的同名变量，删掉一层才露出下一层，所以多删几遍
+    for _NT_I in 1 2 3 4 5; do for _NT_V in $(compgen -e); do case "$_NT_V" in _NT_*) ;; *) unset "$_NT_V" 2>/dev/null || true ;; esac; done; done
+    for _NT_V in $(compgen -A function); do unset -f "$_NT_V" 2>/dev/null || true; done
+    export -n SHELLOPTS BASHOPTS
+    export HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8
+    export OCM_EVENT="$1" OCM_TITLE="ocm 通知" OCM_MESSAGE="$2" OCM_HOST="$_NT_H" OCM_NOTIFY_RUN="$_NT_C"
+    # shellcheck disable=SC2016
+    exec timeout -k 5 20 bash -c 'c=$OCM_NOTIFY_RUN; unset OCM_NOTIFY_RUN; eval "$c"' ) </dev/null >/dev/null 2>&1 &
+  _NT_P=$!; wait "$_NT_P" 2>/dev/null || _NT_R=$?
+  # 不理会 TERM 的子进程会在 timeout 退出后留下来，整组再杀一次
+  if { [ $_NT_R = 124 ] || [ $_NT_R = 137 ]; } && [ $(( $(up_s) - _NT_T )) -ge 19 ]; then NT_TIMEOUT=1; _NT_R=124; kill -KILL -- "-$_NT_P" 2>/dev/null || true; fi
+  return $_NT_R
+}
+_notify_watch_note() {
+  case "$1" in NOTIFY_CMD|WATCH) ;; *) return 0 ;; esac
+  [ -z "${CFG[NOTIFY_CMD]}" ] || [ "${CFG[WATCH]}" = on ] || log_warn "诊断日志关着，不会发通知。"
+}
+cmd_notify() {
+  [ $# = 1 ] && [ "$1" = test ] || { log_err "用法：ocm notify test"; return 2; }
+  check_root; settings_load
+  local rc=0
+  [ -n "${CFG[NOTIFY_CMD]}" ] || { log_err "还没有设置通知命令。"; return 1; }
+  notify_exec test "ocm：这是一条测试通知" || rc=$?
+  ev "NOTIFY event=test rc=$rc"
+  if [ $rc = 0 ]; then log "通知命令执行成功。没收到的话，检查命令里的地址和令牌。"; return 0; fi
+  if [ $NT_TIMEOUT = 1 ]; then log_err "通知命令 20 秒没有结束，已中止。"
+  else log_err "通知命令失败（退出码 $rc）。可以直接在终端运行它，看报错。"; fi
+  return 1
 }
 
 # ---------------- 主循环 ----------------
@@ -3717,6 +3769,7 @@ settings_edit_item() {
   else
     settings_save; unset "OVR[$k]"; _cfg_ev "$k" "$old" "$v"; log "已保存：$(cfg_label "$k")"
     case "$k" in WATCH|AUTOSTART) apply_service_prefs ;; esac
+    _notify_watch_note "$k"
   fi
   _settings_restart_note "$k" "$target"
   _pause
@@ -4198,6 +4251,7 @@ OpenConnect Master Manager v${VERSION}
   log mark <文字>          在事件日志里打标记
   doctor                   体检：检查配置、网络和 VPN，指出问题和怎么办（只看不改）
   heal on|off|status       自动重连开关
+  notify test              试发一条通知，看通知命令能不能用
   config list [-v]         列出全部设置（-v 附说明）
   config get KEY           读取一项
   config set KEY VALUE     修改一项（代理认证用 SOCKS_USER / SOCKS_PASS）
@@ -4272,7 +4326,7 @@ cmd_config() {
     list)
       for k in "${SET_KEYS[@]}"; do
         [ "$k" = SOCKS_AUTH ] && { printf '%-18s = %s\n' "SOCKS_USER" "${CFG[SOCKS_USER]}"; printf '%-18s = %s\n' "SOCKS_PASS" "$( [ -n "${CFG[SOCKS_PASS]}" ] && echo '****')"; continue; }
-        printf '%-18s = %-24s # %s：%s\n' "$k" "$(case "$k" in OC_EXTRA) printf '%s' "${CFG[$k]}" | _redact_args oc ;; EXTRA_PROBE_URL) printf '%s' "${CFG[$k]}" | _redact_url ;; *) printf '%s' "${CFG[$k]}" ;; esac)" "${SET_TITLE[$k]}" "$(cfg_label "$k")"
+        printf '%-18s = %-24s # %s：%s\n' "$k" "$(case "$k" in OC_EXTRA) printf '%s' "${CFG[$k]}" | _redact_args oc ;; EXTRA_PROBE_URL) printf '%s' "${CFG[$k]}" | _redact_url ;; NOTIFY_CMD) cfg_label NOTIFY_CMD ;; *) printf '%s' "${CFG[$k]}" ;; esac)" "${SET_TITLE[$k]}" "$(cfg_label "$k")"
         [ "${2:-}" = -v ] && _set_help "$k" | sed 's/^/      /'
       done; return 0 ;;
     get) [ -n "${2:-}" ] && _is_cfg_key "$2" || { log_err "未知设置项：${2:-}"; return 2; }; printf '%s\n' "${CFG[$2]}" ;;
@@ -4285,6 +4339,7 @@ cmd_config() {
          _cfg_ev "$2" "$old" "$v"
          log "$2 = $( [ "$2" = SOCKS_PASS ] && echo '****' || cfg_label "$2")"
          case "$2" in WATCH|AUTOSTART) apply_service_prefs ;; esac
+         _notify_watch_note "$2"
          case "$SET_NEEDS_RESTART" in *" $2 "*) svc_active && log_warn "VPN 正在运行：重启后生效（ocm restart）。";; esac
          [[ "$2" =~ ^SOCKS_(USER|PASS)$ ]] && svc_active && log_warn "VPN 正在运行：重启后生效（ocm restart）。"
          return 0 ;;
@@ -4305,6 +4360,7 @@ main_entry() {
     log|logs)      shift; cmd_log "$@" ;;
     doctor)        [ $# = 1 ] || { log_err "用法：ocm doctor"; exit 2; }; cmd_doctor ;;
     heal)          shift; cmd_heal "$@" ;;
+    notify)        shift; cmd_notify "$@" ;;
     config)        shift; cmd_config "$@" ;;
     accounts)      check_root; accounts_list ;;
     proxy|proxies) shift; cmd_proxy "$@" ;;
