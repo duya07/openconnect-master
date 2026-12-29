@@ -2152,6 +2152,10 @@ _fb_disengage() { # 为什么停用
 fb_state_write() {
   ( umask 077; { printf '%s %s %s\n%s\n' "$FB_SINCE" "$FB_ADDR" "$FB_NAME" "$FB_WHY"; [ "$FB_OK" = 0 ] || echo confirm; } > "$FB_STATE_FILE.tmp" ) && mv -f "$FB_STATE_FILE.tmp" "$FB_STATE_FILE"
 }
+# 进程号为空就是没在运行：kill -0 0 查的是自己的进程组，永远成立
+_fb_gost_up() { [ -n "$FB_GOST_PID" ] && kill -0 "$FB_GOST_PID" 2>/dev/null; }
+# 接不上：撤掉转发和状态文件，对外端口回到主代理（VPN 不通时由断线保护拦住），下一轮再试。$1=事件名
+_fb_failed() { ev "SUP fallback $1 proxy=${FB_C_NAME// /_}"; _fb_disengage "$1"; return 1; }
 fb_engage() {
   local -a NSX=("$IP_CMD" netns exec "$NETNS_NAME")
   local key was=$FB_ACTIVE old=$FB_NAME
@@ -2166,14 +2170,14 @@ fb_engage() {
   fi
   FB_FAIL_NOTED=0
   key=$(printf '%s|%s|%s' "$FB_C_URL" "$FB_C_IP" "$(fb_inner_port)" | sha256sum | cut -c1-16)
-  if [ "$key" != "$FB_KEY" ] || ! kill -0 "${FB_GOST_PID:-0}" 2>/dev/null; then
+  if [ "$key" != "$FB_KEY" ] || ! _fb_gost_up; then
     _fb_stop_gost
     _proxy_gen_yaml "$FB_C_URL" "$FB_C_HOST" "$FB_C_IP" "$FB_C_PORT" "${VETH_NS_IP}:$(fb_inner_port)" 1 "$FB_YAML" \
-      || { ev "SUP fallback config-failed proxy=${FB_C_NAME// /_}"; sup_log "回落代理「${FB_C_NAME}」：gost 生成配置失败"; return 1; }
+      || { sup_log "回落代理「${FB_C_NAME}」：gost 生成配置失败"; _fb_failed config-failed; return 1; }
     "${NSX[@]}" gost -C "$FB_YAML" >/dev/null 2>&1 &
     FB_GOST_PID=$!; echo "$FB_GOST_PID" > "$FB_GOST_PID_FILE"
     sleep 1 & wait $! 2>/dev/null; rm -f "$FB_YAML"
-    kill -0 "$FB_GOST_PID" 2>/dev/null || { ev "SUP fallback gost-failed proxy=${FB_C_NAME// /_}"; FB_GOST_PID=""; FB_KEY=""; return 1; }
+    _fb_gost_up || { FB_GOST_PID=""; FB_KEY=""; _fb_failed gost-failed; return 1; }
     FB_KEY=$key
   fi
   [ "$FB_C_IP" = "$VETH_HOST_IP" ] || "$IP_CMD" -n "$NETNS_NAME" route replace "${FB_C_IP}/32" via "$VETH_HOST_IP" dev "$VETH_NS" 2>/dev/null
@@ -2182,7 +2186,7 @@ fb_engage() {
   if [ $was = 0 ]; then FB_SINCE=$(now_s); FB_OK=0; FB_FAILS=0; FB_WHY=$(fb_reason); fi
   FB_NAME=$FB_C_NAME; FB_ADDR="${FB_C_IP}:${FB_C_PORT}"
   fb_state_write   # 先写再转：文件不在，就保证对外端口还没被转走
-  _fb_redirect add || { ev "SUP fallback redirect-failed"; [ $was = 1 ] || rm -f "$FB_STATE_FILE"; return 1; }
+  _fb_redirect add || { FB_NAME=$old; _fb_failed redirect-failed; return 1; }
   if [ $was = 0 ] || [ "$old" != "$FB_NAME" ]; then
     ev "SUP fallback on proxy=${FB_NAME// /_} addr=$FB_ADDR reason=$FB_WHY"
     if [ "$FB_WHY" = egress ]; then sup_log "VPN 出不了公网：新连接改走回落代理「${FB_NAME}」（$FB_ADDR）"
@@ -2197,7 +2201,7 @@ fb_tick() {
   if [ "$FB_ACTIVE" = 1 ] && [ "$FB_WHY" != egress ] && [ -e "$EGRESS_BAD" ]; then fb_to_egress; fi
   local now; now=$(now_s); [ "$now" -ge "$FB_NEXT" ] || return 0
   FB_NEXT=$((now + 10))
-  if [ "$FB_ACTIVE" = 1 ] && kill -0 "${FB_GOST_PID:-0}" 2>/dev/null && sup_run _tcp_probe "${FB_ADDR%:*}" "${FB_ADDR##*:}"; then return 0; fi
+  if [ "$FB_ACTIVE" = 1 ] && _fb_gost_up && sup_run _tcp_probe "${FB_ADDR%:*}" "${FB_ADDR##*:}"; then return 0; fi
   [ "$SUP_STOP" = 0 ] || return 0
   [ "$FB_ACTIVE" = 1 ] && ev "SUP fallback check-failed proxy=${FB_NAME// /_} reason=$FB_WHY → reselect"
   fb_engage || true
