@@ -184,6 +184,8 @@ ocm restart
 | 日志 | 采样间隔 `SAMPLE_INTERVAL` | 15 / 30 / 60 秒 | 状态变化后自动加密到 5 秒，持续 3 分钟 |
 | 日志 | 日志总量上限 `LOG_MAX_MB` | 100 / 300 / 1000 | 超出时删最旧的轮转文件 |
 | 日志 | 额外探测 URL `EXTRA_PROBE_URL` | URL | 例如校内资源入口，确认其可达 |
+| 通知 | 通知命令 `NOTIFY_CMD` | 一条命令，空=不通知 | VPN 出故障、恢复、或停止重连时执行，见[通知](#-通知) |
+| 通知 | 故障多久后通知 `NOTIFY_AFTER` | `10m` / `1h30m` / 纯数字＝分钟 | 默认 10 分钟，最短 3 分钟 |
 
 ### ⌨️ 命令行
 
@@ -197,6 +199,7 @@ ocm stop | restart [选项] | status [-v]
 ocm log report [天数] [--full] | log tail | log snapshot [标签] | log mark <文字>
 ocm doctor                        # 体检：哪里有问题、怎么办（只看不改）
 ocm heal on|off|status
+ocm notify test                   # 试发一条通知
 ocm config list [-v] | get KEY | set KEY VALUE
 ocm accounts
 ocm proxy list | add ['一行'] | del 序号|名称 | test [序号|名称] | format
@@ -361,6 +364,70 @@ netns 里常驻第二个 gost（只监听 veth 地址，链路指向选中的代
 
 </details>
 
+### 🔔 通知
+
+VPN 出故障、恢复、或停止重连时，执行一条你自己填的命令。内容在环境变量 `OCM_MESSAGE` 里，标题在 `OCM_TITLE`，另有 `OCM_EVENT`（事件名）和 `OCM_HOST`（主机名）。
+
+**1. 把地址和令牌写进只有 root 能读的文件**，不要直接写在命令里：
+
+```bash
+install -m 600 /dev/null /root/.ocm-notify.conf
+nano /root/.ocm-notify.conf
+```
+
+按你用的服务选一种内容（尖括号里的换成你自己的）：
+
+```text
+# Telegram
+url = "https://api.telegram.org/bot<BOT_TOKEN>/sendMessage"
+data-urlencode = "chat_id=<CHAT_ID>"
+```
+
+```text
+# Bark
+url = "https://api.day.app/<BARK_KEY>"
+```
+
+```text
+# 通用 webhook
+url = "https://hooks.example.com/ocm"
+header = "Authorization: Bearer <TOKEN>"
+```
+
+**2. 填通知命令**，对应上面三种：
+
+```bash
+# Telegram
+ocm config set NOTIFY_CMD 'curl -fsS -K /root/.ocm-notify.conf --data-urlencode "text=$OCM_MESSAGE"'
+# Bark
+ocm config set NOTIFY_CMD 'curl -fsS -K /root/.ocm-notify.conf --data-urlencode "title=$OCM_TITLE" --data-urlencode "body=$OCM_MESSAGE"'
+# 通用 webhook
+ocm config set NOTIFY_CMD 'curl -fsS -K /root/.ocm-notify.conf --data-urlencode "event=$OCM_EVENT" --data-urlencode "host=$OCM_HOST" --data-urlencode "text=$OCM_MESSAGE"'
+```
+
+外层用单引号，`$OCM_MESSAGE` 才会原样存下来。`-f` 不能省：没有它，接口报错也会当成发送成功。也可以在菜单「设置」里填，那里不用加外层引号。
+
+**3. 试发一条**：
+
+```bash
+ocm notify test
+```
+
+| 事件 `OCM_EVENT` | 什么时候发 | 内容 |
+|---|---|---|
+| `outage` | VPN 不通满 `NOTIFY_AFTER`（默认 10 分钟），每次故障一条 | `ocm：VPN 不通已超过 10m05s（连不上 VPN）` |
+| `outage` | 「自动重连」关着时断线，立即发 | `ocm：VPN 已断开，当前设置不会自动重连` |
+| `recovered` | 发过故障通知后恢复；连续 2 次检查正常、且不再走回落代理才算 | `ocm：VPN 已恢复，本次故障 23m10s` |
+| `auth` | 账号或密码被拒，已停止重连 | `ocm：账号或密码被拒，已停止重连` |
+| `start-failed` | 开机自动连接或定时任务启动失败 | `ocm：自动连接失败（网络命名空间建不起来）` |
+| `test` | `ocm notify test` | `ocm：这是一条测试通知` |
+
+- 人工停止不发；在终端上启动、2 分钟内就失败的也不发，屏幕上已经写了原因。
+- `auth`、`start-failed` 和「不会自动重连」这几种，同一种发出后不再重复，直到 VPN 恢复、你在终端上重新启动，或机器重启。
+- 命令最长跑 20 秒。失败后隔 1 分钟再试，最多补发 2 次。结果记在 `events.log`，只有事件名和退出码。
+- 通知由诊断服务发，`WATCH` 关着就不发。
+- 命令以 root 身份执行，工作目录是 `/`，不带你终端里的环境变量（例如 `http_proxy`）。命令内容不会显示在设置列表、日志和快照里；`ocm config get NOTIFY_CMD` 仍原样输出。
+
 ### 定时任务
 
 菜单 `7) 定时启动 / 关闭`：按 cron 表达式添加 `ocm start` 或 `ocm stop`。
@@ -475,6 +542,7 @@ ip netns exec ocm_vpn_space ss -lntp            # gost 在 netns 内监听
 - ✨ **新增**：菜单「管理 VPN 账户」可以修改账户、设默认账户，列表用 `★` 标出默认。修改时直接回车表示不变，密码不显示也不进进程参数。**菜单编号变了**：删除由 2 改为 4，返回由 3 改为 0
 - ✨ **新增**：`ocm log report` 先给结论（在线占比、断线、重连、常见原因、一句建议），后面每个列表只留最近 10 条；加 `--full` 看完整报告，内容和以前一样。写错参数会提示用法并返回 2
 - ✨ **新增**：`ocm doctor`（主菜单 12）体检：检查配置、依赖、网络、网关、端口、转发和 VPN，指出问题和怎么办；VPN 能登录但上不了网时，会说清是解析不了域名还是没有出口。只看不改
+- ✨ **新增**：通知。VPN 不通满 10 分钟（可调）、恢复、或停止重连时执行你填的命令，可以发到 Telegram、Bark 或 webhook，见[通知](#-通知)。默认不通知；`ocm notify test` 试发一条
 - 🔧 **修复**：停止后马上又启动时，状态页的「已持续」会接着上一次会话算。现在从新会话起算
 - 🔧 **修复**：回落代理的进程退出后，只要有一次重启失败就不再重试，代理一直不通，状态页却仍说正在使用。现在会停用并每 10 秒重试一次
 - 🔧 **变更**：回落代理需要 gost v3。装的是 v2 时，`ocm proxy test` 和启动前检查会直接说明，不再报「gost 解析不了这个代理」

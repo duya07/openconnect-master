@@ -185,6 +185,8 @@ Settings are stored in `/etc/oc-master/settings.conf` (`600`). Every item has a 
 | Logs | Sampling interval `SAMPLE_INTERVAL` | 15 / 30 / 60 seconds | Automatically tightens to 5 seconds for 3 minutes after a state change |
 | Logs | Total log size cap `LOG_MAX_MB` | 100 / 300 / 1000 | The oldest rotated files are deleted when exceeded |
 | Logs | Extra probe URL `EXTRA_PROBE_URL` | URL | E.g. an on-campus resource entry point, to confirm it is reachable |
+| Notifications | Notify command `NOTIFY_CMD` | A command, empty = off | Runs when the VPN fails, recovers, or stops reconnecting, see [Notifications](#-notifications) |
+| Notifications | Notify after an outage of `NOTIFY_AFTER` | `10m` / `1h30m` / bare number = minutes | 10 minutes by default, at least 3 minutes |
 
 ### ⌨️ Command Line
 
@@ -198,6 +200,7 @@ ocm stop | restart [options] | status [-v]
 ocm log report [days] [--full] | log tail | log snapshot [label] | log mark <text>
 ocm doctor                        # checkup: what is wrong and what to do (changes nothing)
 ocm heal on|off|status
+ocm notify test                   # send a test notification
 ocm config list [-v] | get KEY | set KEY VALUE
 ocm accounts
 ocm proxy list | add ['line'] | del index|name | test [index|name] | format
@@ -364,6 +367,70 @@ A second gost runs inside the netns (listening only on the veth address, chained
 
 </details>
 
+### 🔔 Notifications
+
+Runs a command of your choice when the VPN fails, recovers, or stops reconnecting. The text is in the environment variable `OCM_MESSAGE`, the title in `OCM_TITLE`; `OCM_EVENT` (event name) and `OCM_HOST` (host name) are set as well.
+
+**1. Put the address and token into a file only root can read**, not into the command itself:
+
+```bash
+install -m 600 /dev/null /root/.ocm-notify.conf
+nano /root/.ocm-notify.conf
+```
+
+Pick the content for your service (replace the parts in angle brackets):
+
+```text
+# Telegram
+url = "https://api.telegram.org/bot<BOT_TOKEN>/sendMessage"
+data-urlencode = "chat_id=<CHAT_ID>"
+```
+
+```text
+# Bark
+url = "https://api.day.app/<BARK_KEY>"
+```
+
+```text
+# Generic webhook
+url = "https://hooks.example.com/ocm"
+header = "Authorization: Bearer <TOKEN>"
+```
+
+**2. Set the notify command** that matches:
+
+```bash
+# Telegram
+ocm config set NOTIFY_CMD 'curl -fsS -K /root/.ocm-notify.conf --data-urlencode "text=$OCM_MESSAGE"'
+# Bark
+ocm config set NOTIFY_CMD 'curl -fsS -K /root/.ocm-notify.conf --data-urlencode "title=$OCM_TITLE" --data-urlencode "body=$OCM_MESSAGE"'
+# Generic webhook
+ocm config set NOTIFY_CMD 'curl -fsS -K /root/.ocm-notify.conf --data-urlencode "event=$OCM_EVENT" --data-urlencode "host=$OCM_HOST" --data-urlencode "text=$OCM_MESSAGE"'
+```
+
+Use single quotes on the outside so that `$OCM_MESSAGE` is stored as is. Do not drop `-f`: without it an error reply from the service counts as sent. You can also enter the command in the [Settings] menu, without the outer quotes.
+
+**3. Send a test**:
+
+```bash
+ocm notify test
+```
+
+| Event `OCM_EVENT` | When it is sent | Text |
+|---|---|---|
+| `outage` | The VPN has been down for `NOTIFY_AFTER` (10 minutes by default), once per outage | `ocm: VPN has been down for over 10m05s (cannot connect to the VPN)` |
+| `outage` | The VPN drops while auto reconnect is off, sent at once | `ocm: VPN disconnected, the current settings do not reconnect` |
+| `recovered` | Recovery after an outage notification; requires 2 good checks in a row and no fallback proxy in use | `ocm: VPN is back, this outage lasted 23m10s` |
+| `auth` | Username or password rejected, reconnecting stopped | `ocm: username or password rejected, reconnecting stopped` |
+| `start-failed` | Connecting at boot or a scheduled start failed | `ocm: automatic connection failed (cannot create the network namespace)` |
+| `test` | `ocm notify test` | `ocm: this is a test notification` |
+
+- Nothing is sent when you stop the VPN yourself, or when a start in a terminal fails within 2 minutes: the reason is already on your screen.
+- `auth`, `start-failed` and "do not reconnect" are not repeated once sent, until the VPN recovers, you start it again in a terminal, or the machine reboots.
+- The command may run for 20 seconds. After a failure it is tried again after 1 minute, at most 2 more times. `events.log` records only the event name and the exit code.
+- Notifications are sent by the diagnostic service, so there are none when `WATCH` is off.
+- The command runs as root in `/`, without the environment variables of your terminal (such as `http_proxy`). Its content is not shown in the settings list, logs or snapshots; `ocm config get NOTIFY_CMD` still prints it as is.
+
 ### Scheduled Tasks
 
 Menu `7) Scheduled Start / Stop`: add `ocm start` or `ocm stop` with a cron expression.
@@ -478,6 +545,7 @@ Run `ocm doctor` first; it points out most problems directly, see [Look Here Fir
 - ✨ **New**: the [Manage VPN Accounts] menu can edit accounts and set the default, marked with `★` in the list. When editing, Enter keeps a value; the password is neither shown nor passed in process arguments. **Menu numbers changed**: delete moved from 2 to 4, back from 3 to 0
 - ✨ **New**: `ocm log report` starts with a conclusion (time online, drops, reconnects, common causes, one piece of advice) and keeps only the latest 10 entries per list; `--full` prints the full report as before. A wrong argument shows the usage and returns 2
 - ✨ **New**: `ocm doctor` (main menu 12) checks configuration, dependencies, network, gateway, port, forwarding and the VPN, and says what is wrong and what to do; when the VPN logs in but has no internet it tells DNS failures from a missing egress. It changes nothing
+- ✨ **New**: notifications. A command of your choice runs when the VPN has been down for 10 minutes (adjustable), recovers, or stops reconnecting, e.g. to send to Telegram, Bark or a webhook, see [Notifications](#-notifications). Off by default; `ocm notify test` sends a test
 - 🔧 **Fixed**: after a stop followed right away by a start, the duration on the status page kept counting from the previous session. It now counts from the new one
 - 🔧 **Fixed**: when the fallback proxy process exited and one restart failed, it was never retried: the proxy stayed down while the status page still said it was in use. It is now disengaged and retried every 10 seconds
 - 🔧 **Changed**: fallback proxies need gost v3. With v2 installed, `ocm proxy test` and the pre-start check now say so instead of "gost cannot parse this proxy"
