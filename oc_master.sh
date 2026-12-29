@@ -2789,7 +2789,7 @@ cmd_status() {
       printf '诊断判定  : %s（已持续 %s）\n' "$st" "$(fmt_dur $(( $(now_s) - wsince )))"
       case "$st $rest" in "UP "*" chk=none"*) [ "${CFG[EGRESS_CHECK]}" != auto ] || echo "            此 VPN 只接管部分网段，不检查公网出口。" ;; esac
     fi
-    local eg; eg=$(grep -o ' eg=[0-9.]*' "$SAMPLES" 2>/dev/null | tail -n1 | cut -d= -f2 || true)
+    local eg=""; [ -f "$FB_STATE_FILE" ] || eg=$(grep -o ' eg=[0-9.]*' "$SAMPLES" 2>/dev/null | tail -n1 | cut -d= -f2 || true)   # 回落期间不测 VPN 出口，旧值不显示
     [ -n "$eg" ] && printf '最近测得出口: %s\n' "$eg"
     [ "$verbose" = -v ] && printf '最新采样  : %s\n' "$rest"
   fi
@@ -3818,10 +3818,11 @@ show_status() {
     elif [ -r "$FB_STATE_FILE" ]; then
       local fs fa fn; read -r fs fa fn < "$FB_STATE_FILE"
       echo -e "    ${C_YELLOW}回落代理:${C_RESET} 使用中「${fn}」${fa}（VPN 恢复后自动切回）"
+    elif [ "${KILL_SWITCH:-}" = proxy ] && [ -e "$EGRESS_BAD" ]; then echo -e "    ${C_YELLOW}回落代理:${C_RESET} 一个都连不上，会继续试"
     fi
     if [ -z "$FB_LINE" ] && [ -r "$WATCH_LIB/current" ]; then
-      local st ws rest eg; read -r st ws rest < "$WATCH_LIB/current"
-      eg=$(grep -o ' eg=[0-9.]*' "$SAMPLES" 2>/dev/null | tail -n1 | cut -d= -f2 || true)
+      local st ws rest eg=""; read -r st ws rest < "$WATCH_LIB/current"
+      [ -f "$FB_STATE_FILE" ] || eg=$(grep -o ' eg=[0-9.]*' "$SAMPLES" 2>/dev/null | tail -n1 | cut -d= -f2 || true)
       local el; if el=$(egress_line $'\n      '); then echo -e "    ${C_YELLOW}${el}${C_RESET}"; echo "      查原因：菜单 12"; else
       echo -e "    ${C_BOLD}诊断:${C_RESET} ${st}（$(fmt_dur $(( $(now_s) - ws )))）${eg:+   最近出口 ${eg}}"
       case "$st $rest" in "UP "*" chk=none"*) [ "${CFG[EGRESS_CHECK]}" != auto ] || echo -e "    此 VPN 只接管部分网段，不检查公网出口。" ;; esac

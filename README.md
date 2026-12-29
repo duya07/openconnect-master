@@ -357,7 +357,7 @@ WS代理|socks5+wss://carol:pw@proxy.example.com:443?path=/ws
 <details>
 <summary>实现方式</summary>
 
-netns 里常驻第二个 gost（只监听 veth 地址，链路指向选中的代理，配置来自权限 600 的临时 YAML，启动后即删除，代理密码不出现在常驻进程的参数里）。VPN 不通时（掉线，或能登录但出不了公网），在 netns 的 `nat PREROUTING` 加一条 `REDIRECT`，把从宿主转发进来的新连接改送到它；VPN 恢复后删掉这条规则。已建立的连接由 conntrack 保持原去向；为此会给代理 IP 加一条经 veth 的 `/32` 路由，并在 netns 里常驻一条 conntrack 规则（否则删掉 REDIRECT 时内核会撤销该 netns 的连接跟踪，回落期间的连接会被重置）。
+netns 里常驻第二个 gost（只监听 veth 地址，链路指向选中的代理，配置来自权限 600 的临时 YAML，启动后即删除，代理密码不出现在常驻进程的参数里）。VPN 不通时（掉线，或能登录但出不了公网），在 netns 的 `nat PREROUTING` 加一条 `REDIRECT`，把从宿主转发进来的新连接改送到它；VPN 恢复后删掉这条规则。已建立的连接由 conntrack 保持原去向；为此会给代理 IP 加一条经 veth 的 `/32` 路由，并在 netns 里常驻一条 conntrack 规则（否则删掉 REDIRECT 时内核会撤销该 netns 的连接跟踪，回落期间的连接会被重置）。切回后，这条路由和对应的放行规则会保留到停止 VPN，只对该代理的 IP 和端口放行。
 
 </details>
 
