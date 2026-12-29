@@ -2555,10 +2555,10 @@ start_preflight() {
 }
 
 run_profile_write() {
-  local k
+  local k tty=0; if [ -t 1 ]; then tty=1; fi
   mkdir -p "$RUN_DIR"; chmod 700 "$RUN_DIR"
   ( umask 077
-    { printf '#LAUNCH_LOG=%s\n' "$LAUNCH_LOG"
+    { printf '#LAUNCH_LOG=%s\n#TTY=%s\n' "$LAUNCH_LOG" "$tty"
       for k in "${SET_KEYS[@]}" SOCKS_USER SOCKS_PASS; do [ "$k" = SOCKS_AUTH ] && continue; printf '%s=%q\n' "$k" "${CFG[$k]:-}"; done
     } > "$RUN_PROFILE" )
 }
@@ -2703,7 +2703,11 @@ cmd_stop() {
   fi
   rm -f "$RESTART_REQ" "$EGRESS_BAD"
   # 放在停完之后，并确认真的停了：没停掉时保底任务要留着
-  svc_active || is_vpn_running || failsafe_cancel || true
+  if ! svc_active && ! is_vpn_running; then
+    failsafe_cancel || true
+    # supervisor 被强杀过时，阶段会停在 up，会被当成故障。failed:* 留着，体检要用
+    case "$(get_phase)" in stopped|stopped:*|failed:*) ;; *) set_phase stopped ;; esac
+  fi
   log "VPN 已停止。"
 }
 stop_vpn() { cmd_stop; }   # 兼容旧调用名（卸载流程等）
@@ -3247,6 +3251,144 @@ cmd_notify() {
   return 1
 }
 
+# 什么时候通知。状态只由观察服务写，存盘是为了它重启后不重发、不漏发。时间都用开机秒数。
+# START 故障开始（0=不在故障中） SENT 这次故障试发过没有 STOP 处理过的停止阶段（整行） RP 见过的 run.conf 时刻 HOLD 从何时起处于 stopped
+# DONE 已成功发出过的停止种类（阶段名），同一种不重复发，直到确认恢复、终端上启动或机器重启
+# PE/PM/PK/PAT/PN 待发的事件、内容、停止种类、何时发、试过几次。只留一条，新的顶掉旧的
+NF_FILE="$WATCH_LIB/notify-state"
+NF_START=0; NF_SENT=0; NF_STOP=""; NF_RP=0; NF_HOLD=0; NF_DONE=""; NF_PE=""; NF_PM=""; NF_PK=""; NF_PAT=0; NF_PN=0
+NF_NEW=0; NF_OK=0; NF_OKAT=0; NF_PID=""; NF_RUN=""; NF_RUNK=""; NF_SAVED=""; NF_LINE=""; NF_PH=""
+nf_boot() { cat /proc/sys/kernel/random/boot_id 2>/dev/null; }
+nf_clear() { NF_START=0; NF_SENT=0; NF_HOLD=0; NF_OK=0; nf_drop; }
+nf_forget() { NF_DONE=""; NF_RUNK=""; }
+nf_drop() { NF_PE=""; NF_PM=""; NF_PK=""; NF_PAT=0; NF_PN=0; }
+nf_load() {
+  local l k v boot="" bad=0
+  nf_clear; nf_forget; NF_STOP=""; NF_RP=0; NF_NEW=0; NF_SAVED=""
+  # 从没有过这个文件 = 刚升级上来：现在的停止阶段是旧账
+  [ -e "$NF_FILE" ] || { NF_NEW=1; return 0; }
+  while IFS= read -r l; do
+    k=${l%%=*}; v=${l#*=}
+    case "$k" in
+      BOOT) boot=$v ;; STOP) NF_STOP=$v ;; PE) NF_PE=$v ;; PM) NF_PM=$v ;; PK) NF_PK=$v ;; DONE) NF_DONE=$v ;;
+      START|SENT|RP|HOLD|PAT|PN) [[ "$v" =~ ^[0-9]{1,12}$ ]] || { bad=1; continue; }; printf -v "NF_$k" '%s' "$v" ;;
+      *) bad=1 ;;
+    esac
+  done 2>/dev/null < "$NF_FILE"
+  # 机器重启过，或文件读坏了：当空的
+  if [ $bad = 1 ] || [ -z "$boot" ] || [ "$boot" != "$(nf_boot)" ]; then nf_clear; nf_forget; NF_STOP=""; NF_RP=0; fi
+  [ "$NF_PN" -lt 3 ] || nf_drop
+}
+nf_save() {
+  local s; printf -v s 'BOOT=%s\nSTART=%s\nSENT=%s\nSTOP=%s\nRP=%s\nHOLD=%s\nDONE=%s\nPE=%s\nPM=%s\nPK=%s\nPAT=%s\nPN=%s' "$(nf_boot)" "$NF_START" "$NF_SENT" "$NF_STOP" "$NF_RP" "$NF_HOLD" "$NF_DONE" "$NF_PE" "$NF_PM" "$NF_PK" "$NF_PAT" "$NF_PN"
+  [ "$s" != "$NF_SAVED" ] || return 0
+  ( umask 077; printf '%s\n' "$s" > "$NF_FILE.tmp" ) 2>/dev/null && mv -f "$NF_FILE.tmp" "$NF_FILE" && NF_SAVED=$s
+  return 0
+}
+nf_queue() { nf_drop; [ -n "${CFG[NOTIFY_CMD]}" ] || return 0; NF_PE=$1; NF_PM=$2; NF_PK=${3:-}; NF_PAT=$(up_s); }
+nf_after() { local n; n=$(_dur_to_s "${CFG[NOTIFY_AFTER]}") || n=600; [ "$n" -ge "$NOTIFY_AFTER_MIN" ] || n=$NOTIFY_AFTER_MIN; echo "$n"; }
+nf_why() {
+  local w="隧道或代理异常"
+  if [ "$S_OCPID" = "-" ]; then w="连不上 VPN"
+  elif [ "$CAND" = FALLBACK ]; then w="代理没有走 VPN"
+  else case "$REASON" in "no-egress(extra"*) w="附加探测地址访问不了" ;; no-egress*) w="能登录，但出不了公网" ;; esac; fi
+  [ ! -f "$FB_STATE_FILE" ] || w="$w，正在走回落代理"
+  echo "$w"
+}
+# 停止类事件。$1=阶段那一行 $2=这次是不是在终端上启动的（1/0）
+nf_stop_event() {
+  local ph=${1%% *} at=${1#* } w
+  case " $NF_DONE " in *" $ph "*) return 0 ;; esac
+  case "$ph" in
+    stopped:no-reconnect) nf_queue outage "ocm：VPN 已断开，当前设置不会自动重连" "$ph"; return 0 ;;
+    failed:*) ;;
+    *) return 0 ;;
+  esac
+  # 终端上启动、120 秒内就失败：用户已经在屏幕上看到了
+  if [ "$2" = 1 ] && [[ "$at" =~ ^[0-9]+$ ]] && [ $((at - NF_RP)) -le 120 ]; then return 0; fi
+  case "${ph#failed:}" in
+    auth) nf_queue auth "ocm：账号或密码被拒，已停止重连" "$ph"; return 0 ;;
+    account) w="账户读取失败" ;;
+    netns) w="网络命名空间建不起来" ;;
+    kill-switch) w="断线保护设置失败" ;;
+    routes) w="SSH 保护路由设置失败" ;;
+    proxy) w="代理启动失败" ;;
+    *) w=${ph#failed:} ;;
+  esac
+  nf_queue start-failed "ocm：自动连接失败（$w）" "$ph"
+}
+# 跟踪阶段和重新启动。每次采样、以及两次采样之间每 WATCH_STEP 秒调用一次：空闲时 120 秒才采样，只看采样会漏掉中间的停止
+nf_track() {
+  local rp h; NF_LINE=""; IFS= read -r NF_LINE 2>/dev/null < "$PHASE_FILE" || true; NF_PH=${NF_LINE%% *}
+  rp=$(stat -c %Y "$RUN_PROFILE" 2>/dev/null || echo 0)
+  if [ $NF_NEW = 1 ]; then NF_NEW=0; NF_RP=$rp; case "$NF_PH" in failed:*|stopped:*) NF_STOP=$NF_LINE ;; esac; fi
+  # 用户在终端上重新启动过：从头算。定时任务或 systemd 拉起的不清
+  if [ "$rp" != "$NF_RP" ]; then NF_RP=$rp; if nf_tty; then nf_clear; nf_forget; fi; fi
+  case "$NF_PH" in
+    # 人工停止：不发。restart 中间也会经过这个阶段，所以先只暂停；停满 60 秒才清掉
+    stopped) h=$NF_HOLD; [ "$h" != 0 ] || h=$(up_s); NF_HOLD=$h
+      if [ $(( $(up_s) - h )) -ge 60 ]; then nf_clear; NF_HOLD=$h; fi ;;
+    ""|stopping) ;;
+    *) if [ "$NF_HOLD" != 0 ]; then if [ $(( $(up_s) - NF_HOLD )) -ge 60 ]; then nf_clear; fi; NF_HOLD=0; fi ;;
+  esac
+}
+nf_tty() { grep -qx '#TTY=1' "$RUN_PROFILE" 2>/dev/null; }
+notify_tick() { nf_track; nf_save; notify_pump; }
+# 每次采样调用一次。$1=当前状态
+notify_step() {
+  local now tty=0; now=$(up_s); nf_track
+  case "$NF_PH" in
+    failed:*|stopped:*) if [ "$NF_LINE" != "$NF_STOP" ]; then
+        NF_STOP=$NF_LINE; nf_clear; if nf_tty; then tty=1; fi; nf_stop_event "$NF_LINE" $tty; fi ;;
+    ""|stopping|stopped) NF_OK=0 ;;
+    *) if [ "$CAND" = UP ]; then nf_up "$now"
+       else NF_OK=0; [ "$1" = UP ] || nf_bad "$now"; fi ;;
+  esac
+  nf_save; notify_pump
+}
+# 恢复 = 连续 2 次采样正常，且没有走回落代理。只要试发过故障通知（不论成败）就通知恢复；没试发过的不再发
+nf_up() {
+  if [ -f "$FB_STATE_FILE" ]; then NF_OK=0; return 0; fi
+  [ $NF_OK -ge 2 ] || NF_OK=$((NF_OK+1)); [ $NF_OK != 1 ] || NF_OKAT=$1
+  [ $NF_OK -ge 2 ] || return 0
+  nf_forget; [ "$NF_START" != 0 ] || return 0
+  if [ "$NF_SENT" = 1 ]; then nf_queue recovered "ocm：VPN 已恢复，本次故障 $(fmt_dur $((NF_OKAT - NF_START)))"
+  elif [ "$NF_PE" = outage ]; then nf_drop; fi
+  NF_START=0; NF_SENT=0
+}
+nf_bad() {
+  [ "$NF_START" != 0 ] || NF_START=$1
+  [ "$NF_SENT" = 0 ] && [ "$NF_PE" != outage ] && [ $(($1 - NF_START)) -ge "$(nf_after)" ] || return 0
+  nf_queue outage "ocm：VPN 不通已超过 $(fmt_dur $(($1 - NF_START)))（$(nf_why)）"
+}
+# 收结果、到时间就发。命令在后台跑，不拖慢采样；两次采样之间每 WATCH_STEP 秒也调用一次。失败后隔 60 秒再试，一共 3 次
+notify_pump() {
+  local rc=0
+  if [ -n "$NF_PID" ]; then
+    if kill -0 "$NF_PID" 2>/dev/null; then return 0; fi
+    wait "$NF_PID" 2>/dev/null || rc=$?
+    ev "NOTIFY event=$NF_RUN rc=$rc"; NF_PID=""
+    if [ $rc = 0 ] && [ -n "$NF_RUNK" ]; then NF_DONE="${NF_DONE:+$NF_DONE }$NF_RUNK"; nf_save; fi
+    # 期间来了新事件时，PN 已归零：这个结果与它无关
+    if [ "$NF_PN" -gt 0 ]; then if [ $rc = 0 ] || [ "$NF_PN" -ge 3 ]; then nf_drop; else NF_PAT=$(( $(up_s) + 60 )); fi; nf_save; fi
+  fi
+  [ -n "$NF_PE" ] && [ "$NF_HOLD" = 0 ] && [ "$(up_s)" -ge "$NF_PAT" ] || return 0
+  [ "$NF_PH" != stopping ] || return 0
+  if [ -z "${CFG[NOTIFY_CMD]}" ] || { [ -n "$NF_PK" ] && [[ " $NF_DONE " == *" $NF_PK "* ]]; }; then nf_drop; nf_save; return 0; fi
+  # 先记「试发过」再执行：中途被打断时宁可重发，不漏发
+  NF_PN=$((NF_PN+1)); NF_PAT=$(( $(up_s) + 60 )); if [ "$NF_PE" = outage ] && [ "$NF_START" != 0 ]; then NF_SENT=1; fi
+  nf_save; NF_RUN=$NF_PE; NF_RUNK=$NF_PK
+  notify_exec "$NF_PE" "$NF_PM" & NF_PID=$!
+}
+# 下一次采样不要晚于该通知的时刻。$1=原来要等几秒
+notify_nap() {
+  local r
+  if [ -n "${CFG[NOTIFY_CMD]}" ] && [ "$NF_START" != 0 ] && [ "$NF_SENT" = 0 ] && [ -z "$NF_PE" ]; then
+    r=$(( NF_START + $(nf_after) - $(up_s) )); if [ $r -gt 0 ] && [ $r -lt "$1" ]; then echo $r; return 0; fi
+  fi
+  echo "$1"
+}
+
 # ---------------- 主循环 ----------------
 _watch_loop() {
   watch_dirs
@@ -3255,7 +3397,7 @@ _watch_loop() {
 
   local status="" since=0 hs=0 rp=0 fast_until=0 last_hb=0 t0 dt nap now bad_start=0 bad_since=0 bad_from=""
   status="INIT"; since=$(now_s); last_hb=$since; hs=$since
-  outage_load || true
+  outage_load || true; nf_load
   FORCE_EGRESS=1
   local cs cfg_at; cfg_at=$(cfg_stamp)
   while :; do
@@ -3364,6 +3506,7 @@ _watch_loop() {
 
     # --- 写采样 ---
     [ "$LOW_DISK" = 0 ] && printf '%s\n' "$LINE" >> "$SAMPLES" 2>/dev/null
+    notify_step "$status"
     printf '%s %s %s\n' "$status" "$hs" "$LINE" > "$WATCH_LIB/current" 2>/dev/null
 
     # --- 心跳、轮转、磁盘、跟随进程看护 ---
@@ -3382,7 +3525,7 @@ _watch_loop() {
     if [ "$now" -lt "$fast_until" ] || [ $inwin = 1 ]; then nap=$FAST_INTERVAL
     elif [ "$status" = STOPPED ]; then nap=$IDLE_INTERVAL
     else nap=$INTERVAL; fi
-    dt=$(( $(now_s) - t0 )); nap=$((nap - dt)); [ $nap -lt 1 ] && nap=1
+    nap=$(notify_nap $nap); dt=$(( $(now_s) - t0 )); nap=$((nap - dt)); [ $nap -lt 1 ] && nap=1
     # 两次采样之间每 WATCH_STEP 秒做一次极轻量存活检查（不发网络请求）：
     #   会话出现/消失、openconnect 进程退出 → 立即提前采样，断线时刻精确到约 5 秒。
     local end=$(( $(now_s) + nap )) left step
@@ -3390,6 +3533,7 @@ _watch_loop() {
       left=$(( end - $(now_s) )); [ $left -le 0 ] && break
       step=$WATCH_STEP; [ $left -lt $step ] && step=$left
       sleep "$step" & wait $!
+      notify_tick
       if [ "$status" = STOPPED ]; then
         { [ -f "$STATE_FILE" ] || pgrep -x openconnect >/dev/null 2>&1; } && break
       else

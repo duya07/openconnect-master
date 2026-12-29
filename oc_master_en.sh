@@ -2555,10 +2555,10 @@ start_preflight() {
 }
 
 run_profile_write() {
-  local k
+  local k tty=0; if [ -t 1 ]; then tty=1; fi
   mkdir -p "$RUN_DIR"; chmod 700 "$RUN_DIR"
   ( umask 077
-    { printf '#LAUNCH_LOG=%s\n' "$LAUNCH_LOG"
+    { printf '#LAUNCH_LOG=%s\n#TTY=%s\n' "$LAUNCH_LOG" "$tty"
       for k in "${SET_KEYS[@]}" SOCKS_USER SOCKS_PASS; do [ "$k" = SOCKS_AUTH ] && continue; printf '%s=%q\n' "$k" "${CFG[$k]:-}"; done
     } > "$RUN_PROFILE" )
 }
@@ -2703,7 +2703,11 @@ cmd_stop() {
   fi
   rm -f "$RESTART_REQ" "$EGRESS_BAD"
   # Only after stopping, and only if it really stopped: otherwise the failsafe job has to stay
-  svc_active || is_vpn_running || failsafe_cancel || true
+  if ! svc_active && ! is_vpn_running; then
+    failsafe_cancel || true
+    # After the supervisor was killed the phase stays at up, which would count as an outage. Keep failed:*, the checkup needs it
+    case "$(get_phase)" in stopped|stopped:*|failed:*) ;; *) set_phase stopped ;; esac
+  fi
   log "VPN stopped."
 }
 stop_vpn() { cmd_stop; }   # compatibility with the old call name (uninstall flow etc.)
@@ -3247,6 +3251,144 @@ cmd_notify() {
   return 1
 }
 
+# When to notify. Only the watcher writes this state; it is kept on disk so that a watcher restart neither repeats nor loses a notification. Times are seconds since boot.
+# START outage start (0 = no outage)  SENT whether this outage was tried  STOP the stop phase already handled (whole line)  RP run.conf time seen  HOLD since when the phase is stopped
+# DONE kinds of stop (phase names) already sent; the same kind is not repeated until a confirmed recovery, a start in a terminal, or a reboot
+# PE/PM/PK/PAT/PN pending event, message, kind of stop, when to send, tries so far. Only one is kept, a newer one replaces it
+NF_FILE="$WATCH_LIB/notify-state"
+NF_START=0; NF_SENT=0; NF_STOP=""; NF_RP=0; NF_HOLD=0; NF_DONE=""; NF_PE=""; NF_PM=""; NF_PK=""; NF_PAT=0; NF_PN=0
+NF_NEW=0; NF_OK=0; NF_OKAT=0; NF_PID=""; NF_RUN=""; NF_RUNK=""; NF_SAVED=""; NF_LINE=""; NF_PH=""
+nf_boot() { cat /proc/sys/kernel/random/boot_id 2>/dev/null; }
+nf_clear() { NF_START=0; NF_SENT=0; NF_HOLD=0; NF_OK=0; nf_drop; }
+nf_forget() { NF_DONE=""; NF_RUNK=""; }
+nf_drop() { NF_PE=""; NF_PM=""; NF_PK=""; NF_PAT=0; NF_PN=0; }
+nf_load() {
+  local l k v boot="" bad=0
+  nf_clear; nf_forget; NF_STOP=""; NF_RP=0; NF_NEW=0; NF_SAVED=""
+  # The file never existed = just upgraded: the current stop phase is old news
+  [ -e "$NF_FILE" ] || { NF_NEW=1; return 0; }
+  while IFS= read -r l; do
+    k=${l%%=*}; v=${l#*=}
+    case "$k" in
+      BOOT) boot=$v ;; STOP) NF_STOP=$v ;; PE) NF_PE=$v ;; PM) NF_PM=$v ;; PK) NF_PK=$v ;; DONE) NF_DONE=$v ;;
+      START|SENT|RP|HOLD|PAT|PN) [[ "$v" =~ ^[0-9]{1,12}$ ]] || { bad=1; continue; }; printf -v "NF_$k" '%s' "$v" ;;
+      *) bad=1 ;;
+    esac
+  done 2>/dev/null < "$NF_FILE"
+  # The machine was rebooted, or the file is damaged: treat it as empty
+  if [ $bad = 1 ] || [ -z "$boot" ] || [ "$boot" != "$(nf_boot)" ]; then nf_clear; nf_forget; NF_STOP=""; NF_RP=0; fi
+  [ "$NF_PN" -lt 3 ] || nf_drop
+}
+nf_save() {
+  local s; printf -v s 'BOOT=%s\nSTART=%s\nSENT=%s\nSTOP=%s\nRP=%s\nHOLD=%s\nDONE=%s\nPE=%s\nPM=%s\nPK=%s\nPAT=%s\nPN=%s' "$(nf_boot)" "$NF_START" "$NF_SENT" "$NF_STOP" "$NF_RP" "$NF_HOLD" "$NF_DONE" "$NF_PE" "$NF_PM" "$NF_PK" "$NF_PAT" "$NF_PN"
+  [ "$s" != "$NF_SAVED" ] || return 0
+  ( umask 077; printf '%s\n' "$s" > "$NF_FILE.tmp" ) 2>/dev/null && mv -f "$NF_FILE.tmp" "$NF_FILE" && NF_SAVED=$s
+  return 0
+}
+nf_queue() { nf_drop; [ -n "${CFG[NOTIFY_CMD]}" ] || return 0; NF_PE=$1; NF_PM=$2; NF_PK=${3:-}; NF_PAT=$(up_s); }
+nf_after() { local n; n=$(_dur_to_s "${CFG[NOTIFY_AFTER]}") || n=600; [ "$n" -ge "$NOTIFY_AFTER_MIN" ] || n=$NOTIFY_AFTER_MIN; echo "$n"; }
+nf_why() {
+  local w="tunnel or proxy problem"
+  if [ "$S_OCPID" = "-" ]; then w="cannot connect to the VPN"
+  elif [ "$CAND" = FALLBACK ]; then w="the proxy is not using the VPN"
+  else case "$REASON" in "no-egress(extra"*) w="the extra probe URL is unreachable" ;; no-egress*) w="logged in, but no internet access" ;; esac; fi
+  [ ! -f "$FB_STATE_FILE" ] || w="$w, using the fallback proxy"
+  echo "$w"
+}
+# Stop events. $1=the phase line $2=whether this run was started in a terminal (1/0)
+nf_stop_event() {
+  local ph=${1%% *} at=${1#* } w
+  case " $NF_DONE " in *" $ph "*) return 0 ;; esac
+  case "$ph" in
+    stopped:no-reconnect) nf_queue outage "ocm: VPN disconnected, the current settings do not reconnect" "$ph"; return 0 ;;
+    failed:*) ;;
+    *) return 0 ;;
+  esac
+  # Started in a terminal and failed within 120 seconds: the user has already seen it on screen
+  if [ "$2" = 1 ] && [[ "$at" =~ ^[0-9]+$ ]] && [ $((at - NF_RP)) -le 120 ]; then return 0; fi
+  case "${ph#failed:}" in
+    auth) nf_queue auth "ocm: username or password rejected, reconnecting stopped" "$ph"; return 0 ;;
+    account) w="cannot read the account" ;;
+    netns) w="cannot create the network namespace" ;;
+    kill-switch) w="cannot set up the kill switch" ;;
+    routes) w="cannot set up the SSH protection routes" ;;
+    proxy) w="cannot start the proxy" ;;
+    *) w=${ph#failed:} ;;
+  esac
+  nf_queue start-failed "ocm: automatic connection failed ($w)" "$ph"
+}
+# Track the phase and restarts. Called on every sample and every WATCH_STEP seconds in between: when idle a sample is taken only every 120 seconds, which could miss a stop
+nf_track() {
+  local rp h; NF_LINE=""; IFS= read -r NF_LINE 2>/dev/null < "$PHASE_FILE" || true; NF_PH=${NF_LINE%% *}
+  rp=$(stat -c %Y "$RUN_PROFILE" 2>/dev/null || echo 0)
+  if [ $NF_NEW = 1 ]; then NF_NEW=0; NF_RP=$rp; case "$NF_PH" in failed:*|stopped:*) NF_STOP=$NF_LINE ;; esac; fi
+  # The user started it again in a terminal: start over. Starts by cron or systemd do not clear anything
+  if [ "$rp" != "$NF_RP" ]; then NF_RP=$rp; if nf_tty; then nf_clear; nf_forget; fi; fi
+  case "$NF_PH" in
+    # Stopped by hand: send nothing. A restart passes through this phase too, so only pause at first and clear after 60 seconds
+    stopped) h=$NF_HOLD; [ "$h" != 0 ] || h=$(up_s); NF_HOLD=$h
+      if [ $(( $(up_s) - h )) -ge 60 ]; then nf_clear; NF_HOLD=$h; fi ;;
+    ""|stopping) ;;
+    *) if [ "$NF_HOLD" != 0 ]; then if [ $(( $(up_s) - NF_HOLD )) -ge 60 ]; then nf_clear; fi; NF_HOLD=0; fi ;;
+  esac
+}
+nf_tty() { grep -qx '#TTY=1' "$RUN_PROFILE" 2>/dev/null; }
+notify_tick() { nf_track; nf_save; notify_pump; }
+# Called once per sample. $1=current status
+notify_step() {
+  local now tty=0; now=$(up_s); nf_track
+  case "$NF_PH" in
+    failed:*|stopped:*) if [ "$NF_LINE" != "$NF_STOP" ]; then
+        NF_STOP=$NF_LINE; nf_clear; if nf_tty; then tty=1; fi; nf_stop_event "$NF_LINE" $tty; fi ;;
+    ""|stopping|stopped) NF_OK=0 ;;
+    *) if [ "$CAND" = UP ]; then nf_up "$now"
+       else NF_OK=0; [ "$1" = UP ] || nf_bad "$now"; fi ;;
+  esac
+  nf_save; notify_pump
+}
+# Recovered = 2 good samples in a row and no fallback proxy in use. Sent whenever the outage notification was tried (successful or not); an untried one is dropped
+nf_up() {
+  if [ -f "$FB_STATE_FILE" ]; then NF_OK=0; return 0; fi
+  [ $NF_OK -ge 2 ] || NF_OK=$((NF_OK+1)); [ $NF_OK != 1 ] || NF_OKAT=$1
+  [ $NF_OK -ge 2 ] || return 0
+  nf_forget; [ "$NF_START" != 0 ] || return 0
+  if [ "$NF_SENT" = 1 ]; then nf_queue recovered "ocm: VPN is back, this outage lasted $(fmt_dur $((NF_OKAT - NF_START)))"
+  elif [ "$NF_PE" = outage ]; then nf_drop; fi
+  NF_START=0; NF_SENT=0
+}
+nf_bad() {
+  [ "$NF_START" != 0 ] || NF_START=$1
+  [ "$NF_SENT" = 0 ] && [ "$NF_PE" != outage ] && [ $(($1 - NF_START)) -ge "$(nf_after)" ] || return 0
+  nf_queue outage "ocm: VPN has been down for over $(fmt_dur $(($1 - NF_START))) ($(nf_why))"
+}
+# Collect the result and send when due. The command runs in the background and does not delay sampling; also called every WATCH_STEP seconds between samples. After a failure it is retried after 60 seconds, 3 tries in all
+notify_pump() {
+  local rc=0
+  if [ -n "$NF_PID" ]; then
+    if kill -0 "$NF_PID" 2>/dev/null; then return 0; fi
+    wait "$NF_PID" 2>/dev/null || rc=$?
+    ev "NOTIFY event=$NF_RUN rc=$rc"; NF_PID=""
+    if [ $rc = 0 ] && [ -n "$NF_RUNK" ]; then NF_DONE="${NF_DONE:+$NF_DONE }$NF_RUNK"; nf_save; fi
+    # If a newer event arrived meanwhile, PN is back at zero: this result does not belong to it
+    if [ "$NF_PN" -gt 0 ]; then if [ $rc = 0 ] || [ "$NF_PN" -ge 3 ]; then nf_drop; else NF_PAT=$(( $(up_s) + 60 )); fi; nf_save; fi
+  fi
+  [ -n "$NF_PE" ] && [ "$NF_HOLD" = 0 ] && [ "$(up_s)" -ge "$NF_PAT" ] || return 0
+  [ "$NF_PH" != stopping ] || return 0
+  if [ -z "${CFG[NOTIFY_CMD]}" ] || { [ -n "$NF_PK" ] && [[ " $NF_DONE " == *" $NF_PK "* ]]; }; then nf_drop; nf_save; return 0; fi
+  # Record the try before running: if interrupted, sending twice is better than losing it
+  NF_PN=$((NF_PN+1)); NF_PAT=$(( $(up_s) + 60 )); if [ "$NF_PE" = outage ] && [ "$NF_START" != 0 ]; then NF_SENT=1; fi
+  nf_save; NF_RUN=$NF_PE; NF_RUNK=$NF_PK
+  notify_exec "$NF_PE" "$NF_PM" & NF_PID=$!
+}
+# Do not sample later than the moment a notification becomes due. $1=planned wait in seconds
+notify_nap() {
+  local r
+  if [ -n "${CFG[NOTIFY_CMD]}" ] && [ "$NF_START" != 0 ] && [ "$NF_SENT" = 0 ] && [ -z "$NF_PE" ]; then
+    r=$(( NF_START + $(nf_after) - $(up_s) )); if [ $r -gt 0 ] && [ $r -lt "$1" ]; then echo $r; return 0; fi
+  fi
+  echo "$1"
+}
+
 # ---------------- Main loop ----------------
 _watch_loop() {
   watch_dirs
@@ -3255,7 +3397,7 @@ _watch_loop() {
 
   local status="" since=0 hs=0 rp=0 fast_until=0 last_hb=0 t0 dt nap now bad_start=0 bad_since=0 bad_from=""
   status="INIT"; since=$(now_s); last_hb=$since; hs=$since
-  outage_load || true
+  outage_load || true; nf_load
   FORCE_EGRESS=1
   local cs cfg_at; cfg_at=$(cfg_stamp)
   while :; do
@@ -3364,6 +3506,7 @@ _watch_loop() {
 
     # --- Write sample ---
     [ "$LOW_DISK" = 0 ] && printf '%s\n' "$LINE" >> "$SAMPLES" 2>/dev/null
+    notify_step "$status"
     printf '%s %s %s\n' "$status" "$hs" "$LINE" > "$WATCH_LIB/current" 2>/dev/null
 
     # --- Heartbeat, rotation, disk, follow-up process care ---
@@ -3382,7 +3525,7 @@ _watch_loop() {
     if [ "$now" -lt "$fast_until" ] || [ $inwin = 1 ]; then nap=$FAST_INTERVAL
     elif [ "$status" = STOPPED ]; then nap=$IDLE_INTERVAL
     else nap=$INTERVAL; fi
-    dt=$(( $(now_s) - t0 )); nap=$((nap - dt)); [ $nap -lt 1 ] && nap=1
+    nap=$(notify_nap $nap); dt=$(( $(now_s) - t0 )); nap=$((nap - dt)); [ $nap -lt 1 ] && nap=1
     # Between two samples, every WATCH_STEP seconds do an ultra-light liveness check (no network requests):
     #   a session appearing/disappearing or the openconnect process exiting -> sample early right away, so the disconnect time is accurate to about 5 seconds.
     local end=$(( $(now_s) + nap )) left step
@@ -3390,6 +3533,7 @@ _watch_loop() {
       left=$(( end - $(now_s) )); [ $left -le 0 ] && break
       step=$WATCH_STEP; [ $left -lt $step ] && step=$left
       sleep "$step" & wait $!
+      notify_tick
       if [ "$status" = STOPPED ]; then
         { [ -f "$STATE_FILE" ] || pgrep -x openconnect >/dev/null 2>&1; } && break
       else
