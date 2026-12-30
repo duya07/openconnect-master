@@ -531,7 +531,7 @@ Run `ocm doctor` first; it points out most problems directly, see [Look Here Fir
 
 ## 📊 Version History
 
-### v8.3.0 (2026-12-28)
+### v8.3.0 (2026-12-30)
 
 - ✨ **New**: the listen scope accepts several addresses, e.g. `127.0.0.1,100.64.0.5`, and the proxy listens only on those local addresses. If one is not on this host yet the VPN connects anyway and it is added once it appears; lost `socat` processes or `iptables` rules are restored as well. With `iptables`, outside connections also work when the forward policy of the host is DROP
 - ✨ **New**: the proxy port in Netns mode accepts both SOCKS5 and HTTP with the same username and password, also while a fallback proxy is in use (requires gost v3)
